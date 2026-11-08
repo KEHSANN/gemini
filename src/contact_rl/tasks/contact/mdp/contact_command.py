@@ -23,6 +23,7 @@ from contact_rl.tasks.contact.mdp.planning import (
   NUM_FEET,
   NUM_SWITCHES,
   GaitPlanner,
+  unit,
   yaw_from_quat_wxyz,
 )
 
@@ -146,7 +147,23 @@ class ContactGoalCommand(CommandTerm):
       self._m_loc_cnt[init_ids] = 0.0
       self._skip_metrics[init_ids] = True
     if len(cont_ids) > 0:
+      prev_contact = self.planner.cur_contact[cont_ids].clone()
       self.planner.advance(cont_ids)
+      # Longitudinal-only branch-free GPU leash:
+      # Project (ref_xy - base_xy) onto the instantaneous travel direction.
+      # Only clamp excessive forward lag along the path (> max_ref_drift) while
+      # preserving the exact lateral path coordinate so lateral drift is NEVER
+      # absorbed into ref_xy!
+      if self.cfg.max_ref_drift is not None and self.cfg.max_ref_drift > 0.0:
+        base_xy = self.robot.data.root_link_pos_w[cont_ids, :2]
+        travel_dir = unit(self.planner.ref_yaw[cont_ids] + self.planner.heading_off[cont_ids])
+        rel = self.planner.ref_xy[cont_ids] - base_xy
+        along = torch.sum(rel * travel_dir, dim=-1, keepdim=True)
+        excess_along = torch.clamp(along - self.cfg.max_ref_drift, min=0.0)
+        self.planner.ref_xy[cont_ids] = self.planner.ref_xy[cont_ids] - excess_along * travel_dir
+        cur = self.planner.cur_contact[cont_ids]
+        lifted = (prev_contact > 0.5) & (cur < 0.5)
+        self.planner._refresh_goals(cont_ids, lifted=lifted)
     self._sync_goals(env_ids)
 
   def _update_command(self) -> None:
@@ -292,9 +309,16 @@ class ContactGoalCommandCfg(CommandTermCfg):
   delta: float = 0.18
   foot_target_height: float = 0.02
 
-  # Tightened from 0.15 m to 0.06 m and gated on stance foot error so the bonus
-  # rewards genuine contact goal completion rather than firing every switch.
-  goal_proximity_threshold: float = 0.06
+  # Relaxed from 0.06 m to 0.10 m so goal discovery triggers reliably during
+  # early locomotion learning.
+  goal_proximity_threshold: float = 0.10
+
+  # Maximum longitudinal distance (m) the virtual reference frame is allowed to
+  # get ahead of the physical robot along the travel direction before being
+  # leashed back (None or <= 0.0 disables the leash; 0.35 m is > 1 full max
+  # stride of 0.30 m, so normal walking/acceleration is never clipped while
+  # early-training stalls cannot let targets run away to infinity).
+  max_ref_drift: float | None = 0.35
 
   goal_dwell_frac: float = 0.5
   discovery_advances_goals: bool = False

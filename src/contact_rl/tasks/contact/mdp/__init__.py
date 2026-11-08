@@ -28,6 +28,8 @@ from .rewards import (  # noqa: F401
   base_angular_velocity_l2,
   base_height_below,
   base_tilt_l2,
+  base_velocity_tracking,
+  base_yaw_tracking,
   contact_detach,
   contact_foot_clearance,
   contact_foot_slip,
@@ -36,5 +38,6 @@ from .rewards import (  # noqa: F401
   goal_discovery_bonus,
   joint_deviation_l2,
   knee_height_below,
+  premature_swing_contact,
   undesired_contact_count,
 )

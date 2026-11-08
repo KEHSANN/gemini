@@ -234,6 +234,7 @@ class GaitPlanner:
     self.ref_yaw = torch.zeros(N, device=dev)
     self.switch = torch.zeros(N, device=dev, dtype=torch.long)
     self.foot_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # p1 (world xy)
+    self.prev_foot_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # lift-off xy
     self.next_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # p2 (world xy)
     self.cur_contact = torch.zeros(N, NUM_FEET, device=dev)  # I^con_1
     self.next_contact = torch.zeros(N, NUM_FEET, device=dev)  # I^con_2
@@ -292,6 +293,9 @@ class GaitPlanner:
     nxt = self.pattern_at(ids, self.switch[ids] + 1)
     tau_land = self._landing_tau(ids)
     land = self.footholds(ids, tau_land)
+    self.prev_foot_xy[ids] = torch.where(
+      lifted.unsqueeze(-1), self.foot_xy[ids], self.prev_foot_xy[ids]
+    )
     foot = torch.where(lifted.unsqueeze(-1), land, self.foot_xy[ids])
     lifts_next = (cur > 0.5) & (nxt < 0.5)
     land_next = self.footholds(ids, tau_land + 1.0)
@@ -309,7 +313,9 @@ class GaitPlanner:
     self.ref_xy[ids] = base_xy
     self.ref_yaw[ids] = base_yaw
     self.switch[ids] = 0
-    self.foot_xy[ids] = self.footholds(ids, torch.zeros(len(ids), device=self.device))
+    init_fh = self.footholds(ids, torch.zeros(len(ids), device=self.device))
+    self.foot_xy[ids] = init_fh
+    self.prev_foot_xy[ids] = init_fh.clone()
     cur = self.pattern_at(ids, self.switch[ids])
     # Feet that swing at switch 0 are treated as having just lifted off.
     self._refresh_goals(ids, lifted=cur < 0.5)

@@ -95,13 +95,16 @@ class UserCommand:
 KEEP_TRAINED_GAIT = "(as trained)"
 
 
-def build_user_command(gait: str, heading_deg: float, speed: float, yaw_rate: float) -> UserCommand:
+def build_user_command(
+  gait: str, heading_deg: float, speed: float, yaw_rate: float, nominal_layout: bool | None = None
+) -> UserCommand:
   """Viewer widget values -> UserCommand (direction in degrees)."""
   return UserCommand(
     gait=None if gait == KEEP_TRAINED_GAIT else gait,
     heading_offset=math.radians(float(heading_deg)),
     speed=float(speed),
     yaw_rate=float(yaw_rate),
+    nominal_layout=nominal_layout,
   )
 
 
