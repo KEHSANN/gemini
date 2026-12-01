@@ -45,6 +45,7 @@ contact-eval = "contact_rl.scripts.evaluate:main"
 contact-watch = "contact_rl.scripts.watch:main"
 contact-doctor = "contact_rl.scripts.doctor:main"
 contact-bench = "contact_rl.scripts.benchmark:main"
+contact-diagnose = "contact_rl.scripts.diagnose:main"
 
 [build-system]
 requires = ["uv_build>=0.8.19,<0.9.0"]

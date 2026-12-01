@@ -6,10 +6,13 @@ the Go2 implementation details disclosed in Omar & Khadiv (SLowRL, 2026):
   * IMU observations (``base_ang_vel``, ``projected_gravity``) enabled in the
     actor by default (``actor_imu=True``) for lateral stability (pace/jump) and
     accurate yaw-rate tracking.
-  * Explicit ``foot_clearance`` reward during the detach phase and ``foot_slip``
-    penalty during the hold phase.
-  * Sharper spatial kernel (``CONTACT_SIGMA_SQ = 0.04``) and stronger reach/hold
-    weights (2.0) to drive foot placement error down to the 3-5 cm range.
+  * Descending Z-arc in ``contact_reach`` + ``premature_swing_contact`` penalty
+    so swinging feet lift to 9.5 cm, stay in the air for the full swing duration
+    (driving Hamming error < 0.6), and land in a single smooth step instead of
+    a big lunge followed by a small corrective hop.
+  * Explicit ``base_vel_tracking`` (with lateral cross-track penalty) and
+    ``base_yaw_tracking`` (with ``base_ang_vel`` restricted to roll/pitch only)
+    to eliminate sideways drift and accurately track sharp curved paths.
   * ``joint_deviation`` restricted to thigh/calf joints with weight -0.01 so
     hip abduction joints can freely track wide/narrow stance widths.
   * Streamlined MuJoCo-Warp solver settings for flat terrain to maximize FPS.
@@ -43,10 +46,9 @@ COMMAND_NAME = "contact"
 FEET_SENSOR_NAME = "feet_ground_contact"
 ILLEGAL_CONTACT_SENSOR_NAME = "illegal_contact"
 
-# Sharper Laplacian kernel exp(-d / sigma^2) with sigma^2 = 0.04 m (4 cm e-fold
-# length scale) so the policy receives a strong gradient all the way down to
-# 2-4 cm foot placement accuracy.
-CONTACT_SIGMA_SQ = 0.04
+# Laplacian kernel exp(-d / sigma^2) with sigma^2 = 0.06 m (6 cm e-fold length
+# scale) for reach and hold; detach uses a wider 0.10 m scale during lift-off.
+CONTACT_SIGMA_SQ = 0.06
 CONTACT_KERNEL = "l2"
 
 MIN_BASE_HEIGHT = 0.25
@@ -233,39 +235,67 @@ def make_contact_env_cfg(actor_imu: bool = True) -> ManagerBasedRlEnvCfg:
     "reach": RewardTermCfg(
       func=mdp.contact_reach,
       weight=2.0,
-      params={**contact_params, "sigma_sq": CONTACT_SIGMA_SQ, "kernel": CONTACT_KERNEL},
+      params={
+        **contact_params,
+        "sigma_sq": CONTACT_SIGMA_SQ,
+        "kernel": CONTACT_KERNEL,
+        "clearance_height": 0.095,
+        "land_window_s": 0.05,
+      },
     ),
     "hold": RewardTermCfg(
       func=mdp.contact_hold,
       weight=2.0,
       params={
         **contact_params,
-        "hold_alpha": 1.0,
+        "hold_alpha": 1.5,
+        "hold_base": 0.6,
         "sigma_sq": CONTACT_SIGMA_SQ,
         "kernel": CONTACT_KERNEL,
       },
     ),
     "detach": RewardTermCfg(
       func=mdp.contact_detach,
-      weight=0.5,
-      params=dict(contact_params),
+      weight=0.8,
+      params={
+        **contact_params,
+        "sigma_sq": 0.10,
+        "kernel": CONTACT_KERNEL,
+        "xy_guide_weight": 0.5,
+        "clearance_height": 0.095,
+      },
     ),
     "foot_clearance": RewardTermCfg(
       func=mdp.contact_foot_clearance,
-      weight=0.5,
-      params={**contact_params, "target_height": 0.08},
+      weight=0.8,
+      params={**contact_params, "target_height": 0.095},
+    ),
+    "premature_contact": RewardTermCfg(
+      func=mdp.premature_swing_contact,
+      weight=-1.2,
+      params={**contact_params, "land_window_s": 0.05},
     ),
     "foot_slip": RewardTermCfg(
       func=mdp.contact_foot_slip,
-      weight=-0.1,
+      weight=-0.25,
       params=dict(contact_params),
+    ),
+    "base_vel_tracking": RewardTermCfg(
+      func=mdp.base_velocity_tracking,
+      weight=1.5,
+      params={"command_name": COMMAND_NAME, "std_sq": 0.10, "lateral_penalty_weight": 0.8},
+    ),
+    "base_yaw_tracking": RewardTermCfg(
+      func=mdp.base_yaw_tracking,
+      weight=1.5,
+      params={"command_name": COMMAND_NAME, "yaw_rate_std_sq": 0.12, "heading_std_sq": 0.08},
     ),
     "goal_discovery": RewardTermCfg(
       func=mdp.goal_discovery_bonus,
       weight=10.0,
       params={"command_name": COMMAND_NAME},
     ),
-    # Auxiliary locomotion penalties.
+    # Auxiliary locomotion penalties (roll/pitch only for base_ang_vel).
     "base_ang_vel": RewardTermCfg(func=mdp.base_angular_velocity_l2, weight=-0.05),
     "joint_vel": RewardTermCfg(func=mdp.joint_vel_l2, weight=-1.0e-3),
     "joint_acc": RewardTermCfg(func=mdp.joint_acc_l2, weight=-2.5e-7),
@@ -298,7 +328,10 @@ def make_contact_env_cfg(actor_imu: bool = True) -> ManagerBasedRlEnvCfg:
       weight=-10.0,
       params={"target": MIN_BASE_HEIGHT},
     ),
-    "base_tilt": RewardTermCfg(func=mdp.base_tilt_l2, weight=-1.0),
+    "base_tilt": RewardTermCfg(
+      func=mdp.base_tilt_l2,
+      weight=-1.0,
+    ),
   }
 
   ##

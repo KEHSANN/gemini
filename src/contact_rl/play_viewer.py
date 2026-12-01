@@ -103,6 +103,7 @@ class ContactPlayViewer(ViserPlayViewer):
       vmax = max(max_train_speed(g, s) for g in GAITS)
       self._speed = gui.add_slider("Speed (m/s)", min=0.0, max=round(2.0 * vmax, 2), step=0.02, initial_value=0.2)
       self._yaw = gui.add_slider("Turning (rad/s)", min=-2 * math.pi, max=2 * math.pi, step=0.05, initial_value=0.0)
+      self._nominal = gui.add_checkbox("Symmetric nominal stance (zero leg_off)", initial_value=True)
       self._all_envs = gui.add_checkbox("Apply to all envs", initial_value=True)
       b_apply = gui.add_button("Apply command")
       b_restore = gui.add_button("Restore trained commands")
@@ -177,7 +178,7 @@ class ContactPlayViewer(ViserPlayViewer):
         if self._liquid is not None and isinstance(kind, str) and kind.startswith("liquid_"):
           self._msg = "liquid: " + self._liquid.handle(kind, arg)
         elif kind == "apply":
-          cmd = build_user_command(self._gait.value, self._heading.value, self._speed.value, self._yaw.value)
+          cmd = build_user_command(self._gait.value, self._heading.value, self._speed.value, self._yaw.value, nominal_layout=bool(self._nominal.value))
           self._warnings = apply_to_command_term(self._term(), cmd, self._ids())
           self._msg = "command applied" + (" (OUT OF TRAINING DISTRIBUTION)" if self._warnings else "")
         elif kind == "restore":

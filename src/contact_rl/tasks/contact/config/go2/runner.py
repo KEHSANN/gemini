@@ -1,20 +1,16 @@
 """On-policy runner for the contact-explicit task.
 
-Extends mjlab's :class:`MjlabOnPolicyRunner` with
-* the paper's **entropy decay** (Section 4, "Training"), applied by wrapping
-  ``self.alg.update`` so the coefficient is set right before every PPO update
-  inside a *single* ``learn()`` call (resume-aware);
-* **TF32 fast matmul** enabled on CUDA GPUs for faster GRU + MLP updates;
-* **observability**: explained variance, entropy + entropy coefficient,
-  iteration / collection / learning time, FPS, GPU memory, written to
-  TensorBoard as ``training/*`` and ``system/*`` next to rsl-rl's own scalars;
-* the project **checkpoint layer** (:mod:`contact_rl.utils.checkpoints`):
-  atomic ``checkpoints/model_<it>.pt``, ``latest.pt``, ``best.pt`` (by mean
-  training episode reward), ``index.json`` and retention;
-* **non-blocking ONNX export**: exports ``policy.onnx`` only when a new best
-  checkpoint is achieved or on graceful stop (avoiding CPU trace stalls every
-  50 iterations);
-* **safe resume** and **graceful stop**.
+Extends mjlab's :class:`MjlabOnPolicyRunner` with:
+* the paper's **entropy decay** (Section 4, "Training"),
+* **Actor-only resume with Critic warmup** when transferring from Flat (94 Critic
+  dims) to SlopeSoft (99 Critic dims),
+* **Curriculum level persistence across resumes**: saves and restores
+  ``terrain_levels`` and ``terrain_types`` in checkpoints (and when resuming a
+  mature SlopeSoft checkpoint such as ``model_20000.pt`` that predates level
+  saving, automatically seeds ``terrain_levels`` across the mature 0..7
+  distribution instead of resetting all 8,192 environments back to Level 0-1!),
+* **TF32 fast matmul** enabled on CUDA GPUs,
+* **non-blocking ONNX export** on new best checkpoints or stop.
 """
 
 from __future__ import annotations
@@ -43,6 +39,7 @@ from .rl_cfg import (
 )
 
 BEST_METRIC = "mean_episode_reward"
+CRITIC_WARMUP_ITERS = 40
 
 
 class TrainingStopped(Exception):
@@ -67,6 +64,7 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
     self._stop_reason: str | None = None
     self._last_ev = float("nan")
     self._last_saved_it: int | None = None
+    self._critic_warmup_remaining: int = 0
     self._wrap_logger()
 
   # ----------------------------------------------------------- configuration
@@ -89,15 +87,80 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
 
   # ----------------------------------------------------------------- resume
 
+  def _set_actor_trainable(self, trainable: bool) -> None:
+    actor = getattr(self.alg, "actor", None) or getattr(self.alg, "actor_critic", None)
+    if actor is not None:
+      for p in actor.parameters():
+        p.requires_grad_(trainable)
+
+  def _restore_curriculum_state(self, raw_ckpt: dict, loaded_it: int) -> None:
+    """Restore ``terrain_levels`` and ``terrain_types`` when resuming a same-task
+    SlopeSoft checkpoint so all 8,192 environments do not reset back to Level 0-1."""
+    unwrapped = getattr(self.env, "unwrapped", None)
+    terrain = getattr(getattr(unwrapped, "scene", None), "terrain", None)
+    if terrain is None or getattr(terrain, "terrain_origins", None) is None:
+      return
+    num_rows, num_cols = terrain.terrain_origins.shape[:2]
+    dev = unwrapped.device
+    n = unwrapped.num_envs
+    env_state = (raw_ckpt.get("infos") or {}).get("env_state") or {}
+
+    if "terrain_levels" in env_state and len(env_state["terrain_levels"]) == n:
+      terrain.terrain_levels[:] = env_state["terrain_levels"].to(device=dev, dtype= terrain.terrain_levels.dtype)
+      if "terrain_types" in env_state and len(env_state["terrain_types"]) == n:
+        terrain.terrain_types[:] = env_state["terrain_types"].to(device=dev, dtype=terrain.terrain_types.dtype)
+      print(
+        f"[INFO] Restored saved curriculum terrain_levels (mean={terrain.terrain_levels.float().mean().item():.2f}).",
+        flush=True,
+      )
+    elif loaded_it >= 1000:
+      # Legacy SlopeSoft checkpoint (e.g. model_20000.pt from v6) that did not
+      # save terrain_levels: initialize using the stationary P(j) = (j+1)/36
+      # distribution (mean ~ 4.67) instead of resetting all envs back to Level 0-1!
+      probs = torch.arange(1, num_rows + 1, device=dev, dtype=torch.float32)
+      probs = probs / probs.sum()
+      terrain.terrain_levels[:] = torch.multinomial(probs, n, replacement=True).to(dtype=terrain.terrain_levels.dtype)
+      terrain.terrain_types[:] = torch.randint(0, num_cols, (n,), device=dev, dtype=terrain.terrain_types.dtype)
+      print(
+        f"[INFO] Seeded curriculum terrain_levels for mature SlopeSoft resume (mean={terrain.terrain_levels.float().mean().item():.2f}).",
+        flush=True,
+      )
+
+    terrain.env_origins[:] = terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types]
+    cm = getattr(unwrapped, "command_manager", None)
+    if cm is not None and "contact" in getattr(cm, "active_terms", ()):
+      term = cm.get_term("contact")
+      if hasattr(term, "refresh_env_origins"):
+        term.refresh_env_origins(torch.arange(n, device=dev, dtype=torch.long))
+
   def load_for_resume(self, path: str | Path, map_location: str | None = None) -> int:
-    """Load full training state; the next iteration is ``iter + 1``."""
+    """Load full training state if Critic shape matches; if Critic observation
+    dimension changed (e.g. transferring from Flat to SlopeSoft), load 100% of
+    the trained Actor weights (strict=True) and enable Critic warmup."""
     path = Path(path).resolve()
     ckpt.validate_checkpoint(path)
-    self.load(str(path), load_cfg=None, strict=True, map_location=map_location or self.device)
-    loaded_it = int(self.current_learning_iteration)
-    self.current_learning_iteration = loaded_it + 1
-    self._resume_source = path
-    return loaded_it
+    loc = map_location or self.device
+    raw = torch.load(str(path), map_location=loc, weights_only=False)
+    try:
+      self.load(str(path), load_cfg=None, strict=True, map_location=loc)
+      loaded_it = int(self.current_learning_iteration)
+      self.current_learning_iteration = loaded_it + 1
+      self._resume_source = path
+      self._restore_curriculum_state(raw, loaded_it)
+      return loaded_it
+    except RuntimeError as err:
+      print(
+        f"[INFO] Full-state load reported shape mismatch ({err}). "
+        f"Loading trained Actor weights only (strict=True) and training Critic from scratch "
+        f"with {CRITIC_WARMUP_ITERS} warmup iterations...",
+        flush=True,
+      )
+      self.load(str(path), load_cfg={"actor": True}, strict=True, map_location=loc)
+      loaded_it = int(raw.get("iter", 0))
+      self.current_learning_iteration = loaded_it + 1
+      self._resume_source = path
+      self._critic_warmup_remaining = CRITIC_WARMUP_ITERS
+      return loaded_it
 
   # --------------------------------------------------------------- logging
 
@@ -180,7 +243,12 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
     assert it is not None
     if self._resume_source is not None and target.resolve() == self._resume_source:
       raise RuntimeError(f"Refusing to overwrite the resume source checkpoint {target}.")
-    env_state = {"common_step_counter": self.env.unwrapped.common_step_counter}
+    unwrapped = self.env.unwrapped
+    env_state: dict = {"common_step_counter": unwrapped.common_step_counter}
+    terrain = getattr(getattr(unwrapped, "scene", None), "terrain", None)
+    if terrain is not None and hasattr(terrain, "terrain_levels"):
+      env_state["terrain_levels"] = terrain.terrain_levels.detach().cpu()
+      env_state["terrain_types"] = terrain.terrain_types.detach().cpu()
     infos = {**(infos or {}), "env_state": env_state}
     saved = self.alg.save()
     saved["iter"] = self.current_learning_iteration
@@ -193,8 +261,7 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
     }
     ckpt.atomic_torch_save(saved, target)
     run_dir = target.parent.parent
-    protect = {ckpt.iteration_of(self._resume_source)} if self._resume_source and \
-      ckpt.run_dir_of_checkpoint(self._resume_source) == run_dir else set()
+    protect = {ckpt.iteration_of(self._resume_source)} if self._resume_source and ckpt.run_dir_of_checkpoint(self._resume_source) == run_dir else set()
     res = ckpt.CheckpointIndex(run_dir).record(
       target, it, BEST_METRIC, self._mean_reward(), self.retention, protect={p for p in protect if p is not None}
     )
@@ -208,7 +275,6 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
       update_run_info(run_dir, last_checkpoint=target.name, last_iteration=it, updated=now_iso())
     if self.cfg.get("upload_model"):
       self.logger.save_model(str(target), it)
-    # Export ONNX when a new best checkpoint is found, on the first save, or on stop.
     if self.export_onnx and (res["is_best"] or self._stop_reason is not None or not (run_dir / "exported" / "policy.onnx").exists()):
       self._export_onnx(run_dir)
 
@@ -248,6 +314,18 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
         self._last_ev = explained_variance(st.values, st.returns)
       except Exception:
         self._last_ev = float("nan")
+
+      if self._critic_warmup_remaining > 0:
+        self._critic_warmup_remaining -= 1
+        self._set_actor_trainable(False)
+        try:
+          out = original_update(*args, **kwargs)
+        finally:
+          self._set_actor_trainable(True)
+        if self._critic_warmup_remaining == 0:
+          print("[INFO] Critic warmup complete: Actor unfrozen for joint PPO updates.", flush=True)
+        return out
+
       return original_update(*args, **kwargs)
 
     self.alg.update = update_with_hooks  # type: ignore[method-assign]

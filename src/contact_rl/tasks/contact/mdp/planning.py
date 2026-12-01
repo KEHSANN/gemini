@@ -1,42 +1,4 @@
-"""Pure-torch contact planning + reward math (no mjlab dependency).
-
-This module holds everything about the contact-explicit task that can be
-expressed without a simulator, so it can be unit-tested in isolation:
-
-* the per-gait **contact sequences** (Section 3.2: the stacked ``I^con``),
-* :class:`GaitPlanner`, the prespecified high-level planner that turns the
-  once-per-environment sampled command parameters (Section 4, "Locomotion")
-  into contact goals for a horizon of two contact switches,
-* the paper's proximity kernel ``exp(-d / sigma^2)`` (Eq. 1-2) and the
-  reach / hold / detach phase masks (Eq. 1-3),
-* ``yaw_from_quat_wxyz`` to read the base heading straight from ``qpos``.
-
-Planner design (the paper specifies the goal *contents* and the sampling
-distributions, not the foothold propagation; this is the documented choice):
-
-A per-environment **reference frame** ``(ref_xy, ref_yaw)`` -- a virtual base
--- advances by ``mean_stride / P`` per contact switch along the travel
-direction (``P`` = gait period in switches, so every foot moves exactly one
-mean stride per gait cycle) and rotates by ``yaw_rate * S`` per switch on
-curved paths. A foot that lifts off is assigned the foothold
-
-    ref(t_mid) (+) R(yaw(t_mid)) @ nominal_e  +  0.5 * (stride_pair - mean) * travel_dir
-
-where ``t_mid`` is the middle of the stance that follows the swing (the hip
-passes over the foot at mid-stance) and ``nominal_e`` is the sampled stance
-layout (hip x, stance width, per-leg offsets). Consequences, all of which the
-previous implementation violated:
-
-* front and hind footholds never drift apart, even when the front and hind
-  strides are sampled differently (previously each pair marched by its own
-  stride, so the pairs separated by ``|s_f - s_h|`` every cycle);
-* the stance layout rotates with the heading on curved paths (previously the
-  foothold rectangle kept its initial world orientation while the path turned);
-* the robot can be asked to move in *any* direction relative to its body
-  ("contact locations are sampled to move in all directions"): the layout is
-  expressed in the body-facing frame and the travel direction is facing +
-  sampled heading offset.
-"""
+"""Pure-torch contact planning + reward math (no mjlab dependency)."""
 
 from __future__ import annotations
 
@@ -51,19 +13,14 @@ FOOT_ORDER = ("FL", "FR", "RL", "RR")
 
 GAITS = ("trot", "pace", "bound", "jump", "crawl")
 
-# Per-gait contact sequences over one period P: 1 = stance/contact.
-# Rows are switches, columns are feet (FL, FR, RL, RR). Every foot swings for
-# exactly one switch per period (the planner relies on this).
 GAIT_PATTERNS: dict[str, list[list[int]]] = {
   "trot": [[1, 0, 0, 1], [0, 1, 1, 0]],  # Diagonal pairs.
   "pace": [[1, 0, 1, 0], [0, 1, 0, 1]],  # Lateral pairs.
   "bound": [[1, 1, 0, 0], [0, 0, 1, 1]],  # Front / hind pairs.
   "jump": [[1, 1, 1, 1], [0, 0, 0, 0]],  # Full flight phase.
-  # One foot swings at a time (statically stable): FL, RR, FR, RL.
   "crawl": [[0, 1, 1, 1], [1, 1, 1, 0], [1, 0, 1, 1], [1, 1, 0, 1]],
 }
 
-# Go2 hip x-offsets (from go2.xml body positions) and lateral side sign.
 GO2_HIP_X = (0.1934, 0.1934, -0.1934, -0.1934)
 SIDE = (1.0, -1.0, 1.0, -1.0)  # Left +, right -.
 PAIR = (0, 0, 1, 1)  # 0 = front pair, 1 = hind pair.
@@ -80,15 +37,8 @@ def _validate_patterns() -> None:
 _validate_patterns()
 
 
-# --------------------------------------------------------------------- math
-
-
 def yaw_from_quat_wxyz(quat: torch.Tensor) -> torch.Tensor:
-  """Heading (yaw) of a MuJoCo ``(w, x, y, z)`` quaternion, ``[..., 4] -> [...]``.
-
-  Identical to ``atan2`` of the body x-axis projected on the ground, i.e. to
-  mjlab's ``EntityData.heading_w``.
-  """
+  """Heading (yaw) of a MuJoCo ``(w, x, y, z)`` quaternion, ``[..., 4] -> [...]``."""
   w, x, y, z = quat.unbind(-1)
   return torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
@@ -109,8 +59,7 @@ def arc_displacement(
 ) -> torch.Tensor:
   """Exact displacement ``[n, 2]`` after ``tau`` switches along a constant-
   curvature path: speed ``v`` and yaw rate ``w`` (both per switch), initial
-  travel direction ``theta0``. Additive in ``tau``, which keeps the planner's
-  lookahead goal ``p2`` identical to the goal ``p1`` realised one switch later.
+  travel direction ``theta0``.
   """
   eps = 1e-6
   straight = torch.abs(w) < eps
@@ -126,13 +75,7 @@ def arc_displacement(
 
 
 def proximity_kernel(dist: torch.Tensor, sigma_sq: float, kernel: str) -> torch.Tensor:
-  """Spatial kernel of Eq. 1-2.
-
-  ``kernel="l2"`` is the paper's literal ``exp(-d / sigma^2)`` with ``d`` the
-  (unsquared) L2 distance. ``kernel="gaussian"`` is ``exp(-d^2 / sigma^2)``,
-  the form used by the previous revision of this repository (kept for
-  ablations).
-  """
+  """Spatial kernel of Eq. 1-2."""
   if sigma_sq <= 0.0:
     raise ValueError(f"sigma_sq must be > 0, got {sigma_sq}.")
   if kernel == "l2":
@@ -143,35 +86,21 @@ def proximity_kernel(dist: torch.Tensor, sigma_sq: float, kernel: str) -> torch.
 
 
 def phase_masks(
-  i_con1: torch.Tensor, i_act: torch.Tensor, s: torch.Tensor, delta: float
+  i_con1: torch.Tensor, i_act: torch.Tensor, s: torch.Tensor, delta: float | torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  """Boolean reach / hold / detach masks ``[N, F]`` of Eq. 1-3.
-
-  * reach  : ``I^con_1 = 0  and  s <= delta``           (Eq. 1)
-  * hold   : ``I^con_1 = I^act = 1``                    (Eq. 2)
-  * detach : ``I^con_1 = I^act = 0  and  s > delta``    (Eq. 3)
-  """
+  """Boolean reach / hold / detach masks ``[N, F]`` of Eq. 1-3."""
   s_ = s.unsqueeze(-1)
+  delta_ = delta.unsqueeze(-1) if isinstance(delta, torch.Tensor) and delta.dim() == 1 else delta
   swing = i_con1 < 0.5
   act = i_act > 0.5
-  reach = swing & (s_ <= delta)
+  reach = swing & (s_ <= delta_)
   hold = (~swing) & act
-  detach = swing & (~act) & (s_ > delta)
+  detach = swing & (~act) & (s_ > delta_)
   return reach, hold, detach
 
 
-# ------------------------------------------------------------------ planner
-
-
 class GaitPlanner:
-  """Prespecified contact planner (the paper's "high-level planner").
-
-  ``cfg`` is duck-typed; it needs ``stride_length_range``,
-  ``stance_width_range``, ``leg_offset_range``, ``heading_range``,
-  ``yaw_rate_range``, ``rel_yaw_rate_envs``, ``gaits`` and
-  ``resampling_time_range``. Command parameters are sampled **once** here
-  (paper: sampling once at initialisation beats per-reset sampling).
-  """
+  """Prespecified contact planner (the paper's "high-level planner")."""
 
   def __init__(
     self,
@@ -182,8 +111,10 @@ class GaitPlanner:
     generator: torch.Generator | None = None,
   ):
     N, dev = num_envs, device
+    self.cfg = cfg
     self.num_envs = N
     self.device = dev
+    self._generator = generator
     g = generator
 
     def U(shape, lo_hi):
@@ -204,12 +135,12 @@ class GaitPlanner:
         pats[gi, k] = torch.tensor(pat[k % len(pat)], dtype=torch.float, device=dev)
     self._patterns = pats  # [G, max_p, 4]
 
-    # --- Per-environment command parameters (sampled once). ---
     allowed = tuple(cfg.gaits) if cfg.gaits is not None else GAITS
     unknown = set(allowed) - set(GAITS)
     if unknown:
       raise ValueError(f"Unknown gaits {sorted(unknown)}; choose from {GAITS}.")
     allowed_ids = torch.tensor([GAITS.index(x) for x in allowed], device=dev)
+    self._allowed_ids = allowed_ids
     self.gait = allowed_ids[
       torch.randint(0, len(allowed_ids), (N,), device=dev, generator=g)
     ]
@@ -218,8 +149,6 @@ class GaitPlanner:
     self.leg_off = U((N, NUM_FEET, 2), cfg.leg_offset_range)  # [N, 4, (lon, lat)]
     use_yaw_rate = torch.rand(N, device=dev, generator=g) < cfg.rel_yaw_rate_envs
     self.use_yaw_rate = use_yaw_rate
-    # Straight envs: fixed travel offset w.r.t. facing, no rotation.
-    # Curved envs: travel along the facing direction, rotating at yaw_rate.
     self.heading_off = torch.where(
       use_yaw_rate, torch.zeros(N, device=dev), U((N,), cfg.heading_range)
     )
@@ -228,17 +157,64 @@ class GaitPlanner:
     )
     lo, hi = cfg.resampling_time_range
     self.switch_dt = 0.5 * (lo + hi)  # Nominal command duration S.
+    self.env_switch_dt: torch.Tensor | None = None
 
-    # --- Per-episode plan state. ---
     self.ref_xy = torch.zeros(N, 2, device=dev)
     self.ref_yaw = torch.zeros(N, device=dev)
     self.switch = torch.zeros(N, device=dev, dtype=torch.long)
     self.foot_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # p1 (world xy)
+    self.prev_foot_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # lift-off xy
     self.next_xy = torch.zeros(N, NUM_FEET, 2, device=dev)  # p2 (world xy)
     self.cur_contact = torch.zeros(N, NUM_FEET, device=dev)  # I^con_1
     self.next_contact = torch.zeros(N, NUM_FEET, device=dev)  # I^con_2
 
-  # ------------------------------------------------------------ helpers
+  def switch_dt_for(self, ids: torch.Tensor) -> float | torch.Tensor:
+    if self.env_switch_dt is not None:
+      return self.env_switch_dt[ids]
+    return self.switch_dt
+
+  def resample_commands(
+    self,
+    ids: torch.Tensor,
+    difficulty_scale: torch.Tensor | None = None,
+  ) -> None:
+    """Resample per-environment command parameters for ``ids``."""
+    n = len(ids)
+    if n == 0:
+      return
+    dev = self.device
+    g = self._generator
+    cfg = self.cfg
+
+    def U(shape, lo_hi):
+      lo, hi = lo_hi
+      return torch.rand(shape, device=dev, generator=g) * (hi - lo) + lo
+
+    self.gait[ids] = self._allowed_ids[
+      torch.randint(0, len(self._allowed_ids), (n,), device=dev, generator=g)
+    ]
+    stride = U((n, 2), cfg.stride_length_range)
+    stance = U((n, 2), cfg.stance_width_range)
+    leg_off = U((n, NUM_FEET, 2), cfg.leg_offset_range)
+    use_yaw_rate = torch.rand(n, device=dev, generator=g) < cfg.rel_yaw_rate_envs
+    heading_off = torch.where(
+      use_yaw_rate, torch.zeros(n, device=dev), U((n,), cfg.heading_range)
+    )
+    yaw_rate = torch.where(
+      use_yaw_rate, U((n,), cfg.yaw_rate_range), torch.zeros(n, device=dev)
+    )
+
+    if difficulty_scale is not None:
+      scale = torch.clamp(0.80 + 0.20 * difficulty_scale.to(dev).float(), 0.80, 1.0)
+      stride = stride * scale.unsqueeze(-1)
+      yaw_rate = yaw_rate * scale
+
+    self.stride[ids] = stride
+    self.stance[ids] = stance
+    self.leg_off[ids] = leg_off
+    self.use_yaw_rate[ids] = use_yaw_rate
+    self.heading_off[ids] = heading_off
+    self.yaw_rate[ids] = yaw_rate
 
   def pattern_at(self, ids: torch.Tensor, switch: torch.Tensor) -> torch.Tensor:
     gait = self.gait[ids]
@@ -264,7 +240,7 @@ class GaitPlanner:
     """Footholds of all feet for a stance centred ``tau`` switches ahead of
     the current reference, ``tau: [n]`` -> ``[n, 4, 2]`` (world xy)."""
     n = len(ids)
-    w_s = self.yaw_rate[ids] * self.switch_dt  # yaw change per switch
+    w_s = self.yaw_rate[ids] * self.switch_dt_for(ids)  # yaw change per switch
     yaw0 = self.ref_yaw[ids]
     yaw_pred = yaw0 + w_s * tau
     mean = self.mean_stride(ids)
@@ -283,8 +259,6 @@ class GaitPlanner:
     )
 
   def _landing_tau(self, ids: torch.Tensor) -> torch.Tensor:
-    # A foot swinging during the current switch lands at the next switch and
-    # stands for P-1 switches; the hip is over it at mid-stance.
     return 1.0 + 0.5 * (self.period(ids) - 1.0)
 
   def _refresh_goals(self, ids: torch.Tensor, lifted: torch.Tensor) -> None:
@@ -292,6 +266,9 @@ class GaitPlanner:
     nxt = self.pattern_at(ids, self.switch[ids] + 1)
     tau_land = self._landing_tau(ids)
     land = self.footholds(ids, tau_land)
+    self.prev_foot_xy[ids] = torch.where(
+      lifted.unsqueeze(-1), self.foot_xy[ids], self.prev_foot_xy[ids]
+    )
     foot = torch.where(lifted.unsqueeze(-1), land, self.foot_xy[ids])
     lifts_next = (cur > 0.5) & (nxt < 0.5)
     land_next = self.footholds(ids, tau_land + 1.0)
@@ -300,8 +277,6 @@ class GaitPlanner:
     self.cur_contact[ids] = cur
     self.next_contact[ids] = nxt
 
-  # --------------------------------------------------------------- API
-
   def reset(self, ids: torch.Tensor, base_xy: torch.Tensor, base_yaw: torch.Tensor):
     """Anchor the plan to the (freshly reset) base pose of ``ids``."""
     if len(ids) == 0:
@@ -309,9 +284,10 @@ class GaitPlanner:
     self.ref_xy[ids] = base_xy
     self.ref_yaw[ids] = base_yaw
     self.switch[ids] = 0
-    self.foot_xy[ids] = self.footholds(ids, torch.zeros(len(ids), device=self.device))
+    init_fh = self.footholds(ids, torch.zeros(len(ids), device=self.device))
+    self.foot_xy[ids] = init_fh
+    self.prev_foot_xy[ids] = init_fh.clone()
     cur = self.pattern_at(ids, self.switch[ids])
-    # Feet that swing at switch 0 are treated as having just lifted off.
     self._refresh_goals(ids, lifted=cur < 0.5)
 
   def advance(self, ids: torch.Tensor) -> None:
@@ -319,7 +295,7 @@ class GaitPlanner:
     if len(ids) == 0:
       return
     prev = self.cur_contact[ids]
-    w_s = self.yaw_rate[ids] * self.switch_dt
+    w_s = self.yaw_rate[ids] * self.switch_dt_for(ids)
     v = self.mean_stride(ids) / self.period(ids)
     one = torch.ones(len(ids), device=self.device)
     self.ref_xy[ids] = self.ref_xy[ids] + arc_displacement(

@@ -1,14 +1,4 @@
-"""Startup consistency checks for the contact-explicit task.
-
-The reach / hold / detach rewards (Eq. 1-3) index three independent things by
-the *same* foot column: the command term's goal buffers, the robot's foot sites,
-and the contact sensor's ``found`` field. Nothing in mjlab guarantees these
-agree -- both name resolvers default to *model* order -- so a reordered MJCF, an
-extra site, or a changed geom pattern would silently permute the feet and
-produce a policy that trains against scrambled goals.
-
-This module provides a ``startup`` event that fails loudly instead.
-"""
+"""Startup consistency checks, slope-aware resets, and curriculum-scaled soft-ground randomisation."""
 
 from __future__ import annotations
 
@@ -16,12 +6,250 @@ from typing import TYPE_CHECKING, Sequence
 
 import torch
 
+from mjlab.entity import Entity
+from mjlab.managers.event_manager import requires_model_fields
+from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor
+from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul, sample_uniform
 
 from contact_rl.tasks.contact.mdp.contact_command import ContactGoalCommand
+from contact_rl.tasks.contact.mdp.planning import yaw_from_quat_wxyz
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
+
+_DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
+
+
+def _quat_from_z_to_normal(normals: torch.Tensor) -> torch.Tensor:
+  """Unit quaternion ``[n, 4]`` rotating ``[0, 0, 1]`` to ``normals [n, 3]``."""
+  nx, ny, nz = normals[:, 0], normals[:, 1], normals[:, 2]
+  w = 1.0 + nz
+  vx = -ny
+  vy = nx
+  vz = torch.zeros_like(w)
+  q = torch.stack([w, vx, vy, vz], dim=-1)
+  norm = torch.norm(q, dim=-1, keepdim=True)
+  return torch.where(
+    norm > 1e-6,
+    q / torch.clamp(norm, min=1e-6),
+    torch.tensor([1.0, 0.0, 0.0, 0.0], device=normals.device),
+  )
+
+
+def reset_root_state_on_terrain(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  pose_range: dict[str, tuple[float, float]],
+  velocity_range: dict[str, tuple[float, float]] | None = None,
+  command_name: str = "contact",
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+  """Reset robot root state on flat OR sloped terrain up to 20 degrees.
+
+  Computes the exact terrain surface height ``z_surface(x, y)`` at the sampled
+  spawn XY, adds ``h0 / nz`` vertical clearance, and aligns the initial base
+  orientation with the local slope normal.
+  """
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+
+  asset: Entity = env.scene[asset_cfg.name]
+  default_root_state = asset.data.default_root_state
+  assert default_root_state is not None
+  root_states = default_root_state[env_ids].clone()
+
+  range_list = [
+    pose_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]
+  ]
+  ranges = torch.tensor(range_list, device=env.device, dtype=torch.float32)
+  pose_samples = sample_uniform(
+    ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=env.device
+  )
+
+  positions = (
+    root_states[:, 0:3] + pose_samples[:, 0:3] + env.scene.env_origins[env_ids]
+  )
+
+  # Query exact slope surface elevation and normal if ContactGoalCommand is active.
+  slope_quat = None
+  if hasattr(env, "command_manager") and command_name in getattr(env.command_manager, "active_terms", ()):
+    term = env.command_manager.get_term(command_name)
+    if isinstance(term, ContactGoalCommand):
+      term.refresh_env_origins(env_ids)
+      normals = term.env_normals[env_ids]
+      nz = torch.clamp(normals[:, 2], min=0.75)
+      h0 = root_states[:, 2] + pose_samples[:, 2]
+      z_surf = term.surface_height_at(positions[:, :2], env_ids)
+      positions[:, 2] = z_surf + h0 / nz
+      slope_quat = _quat_from_z_to_normal(normals)
+
+  orientations_delta = quat_from_euler_xyz(
+    pose_samples[:, 3], pose_samples[:, 4], pose_samples[:, 5]
+  )
+  orientations = quat_mul(root_states[:, 3:7], orientations_delta)
+  if slope_quat is not None:
+    orientations = quat_mul(slope_quat, orientations)
+
+  asset.write_root_link_pose_to_sim(
+    torch.cat([positions, orientations], dim=-1), env_ids=env_ids
+  )
+  if velocity_range:
+    vel_range_list = [
+      velocity_range.get(key, (0.0, 0.0))
+      for key in ["x", "y", "z", "roll", "pitch", "yaw"]
+    ]
+    v_ranges = torch.tensor(vel_range_list, device=env.device, dtype=torch.float32)
+    vel_samples = sample_uniform(
+      v_ranges[:, 0], v_ranges[:, 1], (len(env_ids), 6), device=env.device
+    )
+    asset.write_root_link_velocity_to_sim(
+      root_states[:, 7:13] + vel_samples, env_ids=env_ids
+    )
+
+
+def reset_joints_on_terrain(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  position_range: tuple[float, float] = (-0.1, 0.1),
+  velocity_range: tuple[float, float] = (0.0, 0.0),
+  command_name: str = "contact",
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+  """Reset robot joints with automatic slope-gravity compensation on the thigh
+  and hip joints so that when the torso is tilted parallel to a 20-deg slope by
+  ``reset_root_state_on_terrain``, all 4 legs hang vertically under the hips
+  (``foot_xy == hip_xy``) with the CoM balanced directly over the feet at t=0!
+  """
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  if len(env_ids) == 0:
+    return
+
+  asset: Entity = env.scene[asset_cfg.name]
+  default_jpos = asset.data.default_joint_pos[env_ids].clone()
+  default_jvel = asset.data.default_joint_vel[env_ids].clone()
+
+  jpos = default_jpos + sample_uniform(
+    position_range[0], position_range[1], default_jpos.shape, device=env.device
+  )
+  jvel = default_jvel + sample_uniform(
+    velocity_range[0], velocity_range[1], default_jvel.shape, device=env.device
+  )
+
+  # Compensate thigh pitch and hip roll by the local slope normal in body frame
+  # so the legs point along world vertical at t=0 (keeping CoM centered over feet).
+  if hasattr(env, "command_manager") and command_name in getattr(env.command_manager, "active_terms", ()):
+    term = env.command_manager.get_term(command_name)
+    if isinstance(term, ContactGoalCommand):
+      normals = term.env_normals[env_ids]  # [n, 3]
+      q_root = asset.data.data.qpos[env_ids[:, None], asset.data.indexing.free_joint_q_adr]
+      yaw = yaw_from_quat_wxyz(q_root[:, 3:7])
+      c, s = torch.cos(yaw), torch.sin(yaw)
+      nx_b = c * normals[:, 0] + s * normals[:, 1]
+      ny_b = -s * normals[:, 0] + c * normals[:, 1]
+      thigh_ids = getattr(asset, "_cached_thigh_ids", None)
+      hip_ids = getattr(asset, "_cached_hip_ids", None)
+      if thigh_ids is None or hip_ids is None:
+        thigh_ids, _ = asset.find_joints([".*_thigh_joint"])
+        hip_ids, _ = asset.find_joints([".*_hip_joint"])
+        asset._cached_thigh_ids = thigh_ids  # type: ignore[attr-defined]
+        asset._cached_hip_ids = hip_ids  # type: ignore[attr-defined]
+      if thigh_ids:
+        jpos[:, thigh_ids] += (-0.85 * nx_b).unsqueeze(-1)
+      if hip_ids:
+        jpos[:, hip_ids] += (0.50 * ny_b).unsqueeze(-1)
+
+  limits = asset.data.soft_joint_pos_limits[env_ids]
+  jpos = torch.clamp(jpos, limits[:, :, 0], limits[:, :, 1])
+  asset.write_joint_state_to_sim(jpos, jvel, env_ids=env_ids)
+
+
+@requires_model_fields("geom_solref", "geom_solimp")
+def randomize_ground_compliance(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  soft_prob: float = 0.5,
+  hard_timeconst_range: tuple[float, float] = (0.018, 0.025),
+  soft_timeconst_range: tuple[float, float] = (0.045, 0.080),
+  hard_dampratio_range: tuple[float, float] = (0.90, 1.10),
+  soft_dampratio_range: tuple[float, float] = (0.65, 1.30),
+  hard_dmin_range: tuple[float, float] = (0.85, 0.95),
+  soft_dmin_range: tuple[float, float] = (0.15, 0.45),
+  soft_width_range: tuple[float, float] = (0.035, 0.055),
+  scale_by_terrain_level: bool = True,
+  min_level_scale: float = 0.35,
+  command_name: str = "contact",
+) -> None:
+  """Randomize MuJoCo foot-ground contact impedance (``geom_solref`` and
+  ``geom_solimp``) strictly on the spherical foot geoms (``.*_foot_collision``,
+  which have ``condim = 3`` and ``priority = 1``).
+  """
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+  else:
+    env_ids = env_ids.to(env.device, dtype=torch.int)
+  if len(env_ids) == 0:
+    return
+
+  asset: Entity = env.scene[asset_cfg.name]
+  geom_ids = asset_cfg.geom_ids
+  if isinstance(geom_ids, slice):
+    geom_indices = asset.indexing.geom_ids
+  else:
+    geom_indices = asset.indexing.geom_ids[
+      torch.tensor(geom_ids, device=env.device, dtype=torch.long)
+    ]
+
+  n = len(env_ids)
+  dev = env.device
+  is_soft = torch.rand(n, device=dev) < soft_prob
+
+  def _u(lo_hi: tuple[float, float]) -> torch.Tensor:
+    lo, hi = lo_hi
+    return torch.rand(n, device=dev) * (hi - lo) + lo
+
+  tc_hard = _u(hard_timeconst_range)
+  tc_soft = _u(soft_timeconst_range)
+  dr_hard = _u(hard_dampratio_range)
+  dr_soft = _u(soft_dampratio_range)
+  dm_hard = _u(hard_dmin_range)
+  dm_soft = _u(soft_dmin_range)
+  w_hard = torch.full((n,), 0.023, device=dev)
+  w_soft = _u(soft_width_range)
+
+  terrain = getattr(env.scene, "terrain", None)
+  if (
+    scale_by_terrain_level
+    and terrain is not None
+    and hasattr(terrain, "terrain_levels")
+    and getattr(terrain, "max_terrain_level", None)
+  ):
+    denom = float(max(terrain.max_terrain_level - 1, 1))
+    lvl_frac = torch.clamp(terrain.terrain_levels[env_ids].float() / denom, 0.0, 1.0)
+    alpha = min_level_scale + (1.0 - min_level_scale) * lvl_frac
+    tc_soft = tc_hard + alpha * (tc_soft - tc_hard)
+    dm_soft = dm_hard - alpha * (dm_hard - dm_soft)
+    w_soft = w_hard + alpha * (w_soft - w_hard)
+
+  tc = torch.where(is_soft, tc_soft, tc_hard)
+  dratio = torch.where(is_soft, dr_soft, dr_hard)
+  dmin = torch.where(is_soft, dm_soft, dm_hard)
+  width = torch.where(is_soft, w_soft, w_hard)
+
+  env_grid, geom_grid = torch.meshgrid(env_ids, geom_indices, indexing="ij")
+  env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc.unsqueeze(-1).expand(-1, len(geom_indices))
+  env.sim.model.geom_solref[env_grid, geom_grid, 1] = dratio.unsqueeze(-1).expand(-1, len(geom_indices))
+  env.sim.model.geom_solimp[env_grid, geom_grid, 0] = dmin.unsqueeze(-1).expand(-1, len(geom_indices))
+  env.sim.model.geom_solimp[env_grid, geom_grid, 1] = 0.95
+  env.sim.model.geom_solimp[env_grid, geom_grid, 2] = width.unsqueeze(-1).expand(-1, len(geom_indices))
+
+  if hasattr(env, "command_manager") and command_name in getattr(env.command_manager, "active_terms", ()):
+    term = env.command_manager.get_term(command_name)
+    if isinstance(term, ContactGoalCommand):
+      term.ground_compliance[env_ids, 0] = tc
+      term.ground_compliance[env_ids, 1] = dmin
 
 
 def check_foot_ordering(
@@ -31,19 +259,7 @@ def check_foot_ordering(
   sensor_name: str,
   foot_order: Sequence[str],
 ) -> None:
-  """Verify the command term and the contact sensor use ``foot_order``.
-
-  Args:
-    env: The environment.
-    env_ids: Unused (startup events receive ``None``).
-    command_name: Key of the :class:`ContactGoalCommand` term.
-    sensor_name: Key of the feet :class:`ContactSensor`.
-    foot_order: The canonical foot order, e.g. ``("FL", "FR", "RL", "RR")``.
-
-  Raises:
-    ValueError: If either the command term's foot sites or the sensor's contact
-      slots deviate from ``foot_order``.
-  """
+  """Verify the command term and the contact sensor use ``foot_order``."""
   del env_ids  # Startup event.
   expected = tuple(foot_order)
 
@@ -70,9 +286,6 @@ def check_foot_ordering(
       f"Sensor '{sensor_name}' is {type(sensor).__name__}, expected ContactSensor."
     )
 
-  # ``ContactSensor`` does not publish its resolved primary names; ``_slots`` is
-  # built in column order (primary-major, then field) in ``edit_spec``. Skip the
-  # check rather than crash if that internal ever changes.
   slots = getattr(sensor, "_slots", None)
   if not slots:
     return
@@ -82,7 +295,6 @@ def check_foot_ordering(
       f"Sensor '{sensor_name}' has {len(primaries)} 'found' columns "
       f"({primaries}), expected {len(expected)} for feet {expected}."
     )
-  # Foot geoms are named ``<FOOT>_foot_collision``; compare the leg prefix.
   resolved = tuple(p.rsplit("/", 1)[-1].split("_", 1)[0] for p in primaries)
   if resolved != expected:
     raise ValueError(

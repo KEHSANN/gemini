@@ -1,13 +1,22 @@
-"""Unitree Go2 contact-explicit locomotion environment configuration."""
+"""Unitree Go2 contact-explicit locomotion environment configurations (Flat & SlopeSoft)."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
+from mjlab.terrains import TerrainEntityCfg
 
 from contact_rl.robots.go2 import get_go2_robot_cfg
+from contact_rl.tasks.contact import mdp
 from contact_rl.tasks.contact.contact_env_cfg import (
+  COMMAND_NAME,
   FEET_SENSOR_NAME,
   FOOT_ORDER,
   ILLEGAL_CONTACT_SENSOR_NAME,
@@ -15,6 +24,9 @@ from contact_rl.tasks.contact.contact_env_cfg import (
 )
 
 # Foot collision geoms, ordered to match ``FOOT_ORDER`` (FL, FR, RL, RR).
+# Note: In src/contact_rl/robots/go2.py (FULL_COLLISION), _FOOT_GEOMS are
+# explicitly configured with condim=3 (tangential friction cone) and priority=1,
+# whereas all other collision geoms are overridden to condim=1 (frictionless).
 _FOOT_GEOMS = tuple(f"{name}_foot_collision" for name in FOOT_ORDER)
 
 # Every non-foot collision geom of go2.xml. Ground contact on any of them
@@ -23,6 +35,15 @@ _ILLEGAL_GEOMS = ("base1_collision", "base2_collision", "base3_collision") + tup
   f"{leg}_{part}_collision"
   for leg in FOOT_ORDER
   for part in ("hip", "thigh", "calf1", "calf2")
+)
+
+# On soft spongy ground where feet intentionally sink 2.5-3.5 cm into the mat,
+# exclude calf2_collision (lower ankle) from illegal contact while keeping all
+# upper calf (knee), thigh, hip, and base geoms strictly penalized.
+_SLOPE_SOFT_ILLEGAL_GEOMS = ("base1_collision", "base2_collision", "base3_collision") + tuple(
+  f"{leg}_{part}_collision"
+  for leg in FOOT_ORDER
+  for part in ("hip", "thigh", "calf1")
 )
 
 # Paper, Section 4 "Training": 8192 parallel environments. Override with
@@ -36,13 +57,7 @@ GO2_PAPER_ACTION_SCALE = 0.35
 def unitree_go2_flat_env_cfg(
   play: bool = False, improved: bool = True
 ) -> ManagerBasedRlEnvCfg:
-  """Go2 flat-terrain contact-explicit configuration.
-
-  Args:
-    play: Evaluation / visualisation variant (no pushes, no obs noise).
-    improved: Enables IMU signals in the actor (now True by default, matching
-      Omar & Khadiv's R^82 observation in SLowRL 2026).
-  """
+  """Go2 flat-terrain contact-explicit configuration."""
   cfg = make_contact_env_cfg(actor_imu=improved)
 
   cfg.scene.entities = {"robot": get_go2_robot_cfg()}
@@ -85,5 +100,105 @@ def unitree_go2_flat_env_cfg(
     cfg.viewer.max_extra_envs = 0
     cfg.viewer.width = 640
     cfg.viewer.height = 480
+
+  return cfg
+
+
+def unitree_go2_slope_soft_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Go2 multi-regime Slope (0 to 20 deg) + Soft/Compliant ground configuration
+  with automatic 3-axis stage progression (Curriculum Learning).
+  """
+  cfg = unitree_go2_flat_env_cfg(play=play, improved=True)
+
+  # Exclude lower ankle (calf2_collision) from illegal contact sensor so 2.5-3.5 cm
+  # foot sinkage into soft spongy mats is not falsely penalized as kneeling.
+  new_sensors = []
+  for s_cfg in cfg.scene.sensors or ():
+    if s_cfg.name == ILLEGAL_CONTACT_SENSOR_NAME:
+      s_cfg = replace(
+        s_cfg,
+        primary=ContactMatch(
+          mode="geom", pattern=_SLOPE_SOFT_ILLEGAL_GEOMS, entity="robot"
+        ),
+      )
+    new_sensors.append(s_cfg)
+  cfg.scene.sensors = tuple(new_sensors)
+
+  # Ensure physical Coulomb traction on 20-deg dynamic slopes:
+  # tan(20 deg) = 0.364, and dynamic 2-foot gaits (trot/pace/bound/jump) on
+  # 20-deg soft slopes require mu >= 0.60 so feet do not physically slide out!
+  # In play/evaluation mode, use deterministic nominal rubber friction (0.85).
+  cfg.events["foot_friction"].params["ranges"] = (0.85, 0.85) if play else (0.60, 1.25)
+
+  # 1. Procedural 20m x 20m tilted-box terrain generator (0 to 20 degrees).
+  cfg.scene.terrain = TerrainEntityCfg(
+    terrain_type="generator",
+    terrain_generator=replace(mdp.SLOPE_SOFT_TERRAINS_CFG),
+    max_init_terrain_level=None if play else 1,
+  )
+
+  contact_cmd = cfg.commands[COMMAND_NAME]
+  assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
+  contact_cmd.resample_on_reset_prob = 0.0 if play else 0.50
+
+  # 2. Privileged Critic-only observation: slope normal (3) + ground softness (2).
+  cfg.observations["critic"].terms["terrain_and_compliance"] = ObservationTermCfg(
+    func=mdp.terrain_and_compliance_privileged,
+    params={"command_name": COMMAND_NAME},
+  )
+
+  # 3. Slope-aware root reset (spawns at exact sloped Z + h0/nz + normal orientation).
+  cfg.events["reset_base"] = EventTermCfg(
+    func=mdp.reset_root_state_on_terrain,
+    mode="reset",
+    params={
+      "pose_range": {
+        "x": (-0.5, 0.5),
+        "y": (-0.5, 0.5),
+        "z": (0.0, 0.02),
+        "yaw": (-3.14, 3.14),
+      },
+      "velocity_range": {},
+      "command_name": COMMAND_NAME,
+    },
+  )
+
+  # 4. Soft/compliant vs Hard ground randomisation applied strictly to
+  # _FOOT_GEOMS (which have condim=3 and priority=1 in go2.py).
+  cfg.events["ground_compliance_startup"] = EventTermCfg(
+    mode="startup",
+    func=mdp.randomize_ground_compliance,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", geom_names=_FOOT_GEOMS),
+      "soft_prob": 0.5,
+      "scale_by_terrain_level": not play,
+      "command_name": COMMAND_NAME,
+    },
+  )
+  cfg.events["ground_compliance_reset"] = EventTermCfg(
+    mode="reset",
+    func=mdp.randomize_ground_compliance,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", geom_names=_FOOT_GEOMS),
+      "soft_prob": 0.5,
+      "scale_by_terrain_level": not play,
+      "command_name": COMMAND_NAME,
+    },
+  )
+
+  # 5. Stage progression curriculum (active during training, disabled in play).
+  if not play:
+    cfg.curriculum["terrain_levels"] = CurriculumTermCfg(
+      func=mdp.terrain_levels_contact,
+      params={"command_name": COMMAND_NAME},
+    )
+
+  # 6. Increase solver iterations slightly for stable 20-deg slope + soft contact.
+  cfg.sim.nconmax = 48
+  cfg.sim.njmax = 180
+  cfg.sim.mujoco.iterations = 10
+  cfg.sim.mujoco.ls_iterations = 16
 
   return cfg
