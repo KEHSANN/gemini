@@ -7,33 +7,84 @@
 
 ---
 
-## 1. Live Implementation Status
+## 1. Implementation Status — ALL 5 PHASES COMPLETE (Code Ready for GPU VPS Execution)
 
 | Phase | Scope | Code Status | Branch(es) |
 | --- | --- | --- | --- |
-| **Phase 1** | Online Terrain & Compliance Estimator ($\hat{\phi}_t = (\hat{n}_x, \hat{n}_y, \hat{n}_z, \hat{t}_c, \hat{d}_r)$) + supervised PPO loss + Flat-Hard → 20° Soft transition evaluation | `[DONE]` | `v14-journal-suite`, `exp/phase1-online-estimator` |
-| **Phase 2** | Per-foot independent height/normal queries + Undulating Sinusoidal, Split-Stiffness, and Step-Change Stiffness terrains + evaluation/videos | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
-| **Phase 3** | Dynamic force-dependent $d_{\text{sink,dyn},i}$, fix constant `0.35s` switch-dt bugs, curriculum expansion $S \in [0.25, 0.55]$, sinkage analyzer | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
-| **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + CoT, Peak Torque, Landing Impact, Lateral Drift + 3-seed `mean ± std` LaTeX aggregator | `[DONE]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
-| **Phase 5** | Zero-shot C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay + IMU noise, 160-tile Mechanical Compliant Spring-Damper Tiles, `30–60 N` pushes, `+2..+5 kg` payload, Live 5-Gait switching | `[IN PROGRESS]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
+| **Phase 1** | Online Terrain & Compliance Estimator ($\hat{\phi}_t = (\hat{n}_x, \hat{n}_y, \hat{n}_z, \hat{t}_c/0.08, \hat{d}_r)$) + supervised PPO loss ($\lambda=0.75$) + detached feedback injection + zero-shock `256 -> 261` legacy checkpoint migration + Flat-Hard → 20° Soft transition evaluator (`contact-eval-estimator`) | `[DONE]` | `v14-journal-suite`, `exp/phase1-online-estimator` |
+| **Phase 2** | Independent per-foot `surface_height_at` / `surface_normal_at` / `effective_support_normal_w` + 3 new terrains (`HfUndulatingSinusoidalTerrainCfg`, `SplitStiffnessTerrainCfg`, `StepChangeStiffnessTerrainCfg`) + 50 Hz CUDA-graph-safe `update_spatial_foot_compliance` + evaluator/videos (`contact-eval-hetero`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
+| **Phase 3** | Force-dependent dynamic $d_{\text{sink,dyn},i} = \text{clip}(0.55(t_{c,i}-0.025)(F_{z,i}/55), 0, 0.052)$, fixed all 5 constant-`0.35s` `switch_dt` bugs, curriculum command duration expansion $S: [0.34, 0.36] \to [0.25, 0.55]$, empirical sinkage analyzer (`contact-analyze-sinkage`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
+| **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + Biomechanical Metrics (`CoT`, Peak Torque, Landing Impact Force, Lateral Drift, Foot-Pulling Force Osc, Stance Chatter) + 3-seed `mean ± std` CSV/MD/LaTeX aggregator (`contact-aggregate-ablations`) | `[DONE]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
+| **Phase 5** | Zero-shot standalone C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), altered `solimp`/`impratio`, `10–20 ms` FIFO delay + 2× IMU noise + `500 Hz`, 160-body physical `Compliant Spring-Damper Tiles` (`k=2200, c=85`, rigid `solref`), `30–60 N` pushes, `+2..+5 kg` payload, and 15 s live 5-gait switching (`contact-sim2sim`) | `[DONE]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
+
+*(Note: All code was verified via `python -m compileall` and pure-Python/NumPy math tests `tests/test_journal_upgrades.py` on a GPU-free laptop. No GPU training or MuJoCo simulation was executed locally; run the scripts in `scripts/journal/` on your CUDA GPU server.)*
 
 ---
 
-## 2. Branch Map (Why Multiple Branches Exist)
+## 2. GitHub Branch Topology
 
-* `v13` — Exact pre-upgrade baseline (`model_28100`). **Do not modify.**
-* `v14-journal-suite` — **Master unified branch** containing ALL 5 phases, ALL registered task IDs, ALL evaluation scripts, and VPS runner scripts (`scripts/journal/`).
-* `exp/phase1-online-estimator` — Isolated Phase 1 branch (`Mjlab-Contact-SlopeSoft-Unitree-Go2` defaults to EstimatorRNNModel + EstimatorPPO).
-* `exp/phase2-3-heterogeneous-dynsink` — Isolated Phase 1+2+3 branch (Heterogeneous terrains + Dynamic $d_{\text{sink}}$ + $S \in [0.25, 0.55]$ curriculum).
-* `ablation/paper-rewards-slopesoft` — Dedicated Baseline 1 comparison branch (exact L4DC-2026 raw rewards on our `SlopeSoft` curriculum + 99-dim Critic).
-* `ablation/no-sink-forgiveness` — Dedicated Baseline 2 comparison branch ($d_{\text{sink}} = 0$, `calf2` penalized, Foot-Pulling Instability logging).
-* `ablation/no-online-estimator` — Dedicated Baseline 3 comparison branch (Phase 2+3 environment without the online estimator head/loss).
-* `exp/phase5-sim2sim-cross-solver` — Dedicated Phase 5 Cross-Solver & Mechanical Spring-Damper Tile Sim-to-Sim branch.
+| Branch | Purpose | Default `Mjlab-Contact-SlopeSoft-Unitree-Go2` Behavior |
+| --- | --- | --- |
+| `v13` | Original `model_28100` snapshot (**untouched**) | Original v13 SlopeSoft |
+| **`v14-journal-suite`** | **Master unified branch (ALL 5 phases + ALL task IDs + ALL scripts)** | Preserves v13 task ID; exposes all 5 new journal/ablation task IDs below |
+| `exp/phase1-online-estimator` | Standalone Phase 1 branch | Runs Phase 1 Online Terrain/Compliance Estimator on SlopeSoft |
+| `exp/phase2-3-heterogeneous-dynsink` | Standalone Phase 1+2+3 branch | Runs Heterogeneous Terrains + Dynamic $d_{\text{sink}}$ + $S \in [0.25, 0.55]$ + Estimator |
+| `ablation/paper-rewards-slopesoft` | Phase 4 — Baseline 1 | Runs exact L4DC-2026 Paper Rewards on our SlopeSoft curriculum + 99-dim Critic |
+| `ablation/no-sink-forgiveness` | Phase 4 — Baseline 2 | Runs $d_{\text{sink}}=0$ + `calf2` penalized (measures Foot-Pulling Instability) |
+| `ablation/no-online-estimator` | Phase 4 — Baseline 3 | Runs Phase 2+3 Heterogeneous environment without Online Estimator |
+| `exp/phase5-sim2sim-cross-solver` | Phase 5 — Sim-to-Sim | Dedicated branch highlighting standalone C-MuJoCo Cross-Solver & 160-Tile Spring-Damper validation |
 
 ---
 
-## 3. Instructions for Continuing with Another AI Assistant
+## 3. Registered Task IDs on `v14-journal-suite`
 
-If a session reaches its limit, hand the next AI assistant this single prompt:
+| Task ID | Description |
+| --- | --- |
+| `Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2` | Phases 1 + 3 (Online Estimator + Dynamic $d_{\text{sink,dyn},i}$ + $S \in [0.25, 0.55]$ on 8-regime SlopeSoft) |
+| `Mjlab-Contact-Hetero-Journal-Unitree-Go2` | Full Phases 1 + 2 + 3 (Planar + Undulating 20° + Split-Stiffness + Step-Change + Estimator + Dynamic $d_{\text{sink}}$) |
+| `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` | Phase 4 Baseline 1: Pure L4DC-2026 Eq. 1–3 rewards + our SlopeSoft curriculum & 99-dim Critic |
+| `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` | Phase 4 Baseline 2: `Ours w/o Sink Forgiveness` ($d_{\text{sink}} = 0$, `calf2` penalized) |
+| `Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2` | Phase 4 Baseline 3: Heterogeneous + Dynamic $d_{\text{sink}}$ w/o Online Estimator |
 
-> Read `HANDOFF_FOR_AI.md` and `docs/JOURNAL_UPGRADE_ROADMAP.md` on branch `v14-journal-suite` of `https://github.com/KEHSANN/gemini`. Check the Live Implementation Status table in `HANDOFF_FOR_AI.md` and continue from the first `[IN PROGRESS]` or `[PENDING]` phase without running GPU simulation locally. Do not alter `uv.lock` or `dependencies` in `pyproject.toml`, keep `v13` untouched, and push updated code + `HANDOFF_FOR_AI.md` to GitHub after each milestone.
+---
+
+## 4. New CLI Commands & Key Files
+
+| Command | Script | Purpose |
+| --- | --- | --- |
+| `contact-eval-estimator` | `src/contact_rl/scripts/eval_estimator_transition.py` | Phase 1: Flat-Hard → 20° Soft step-response plot, convergence ms, RMSE |
+| `contact-analyze-sinkage` | `src/contact_rl/scripts/analyze_sinkage.py` | Phase 3: Empirical foot sinkage vs $F_z$ across all 5 gaits (`Jump` > 2.8 cm proof) |
+| `contact-eval-hetero` | `src/contact_rl/scripts/eval_heterogeneous_terrains.py` | Phase 2: Tables, plots & MP4 videos across Undulating, Split-Stiffness, Step-Change |
+| `contact-aggregate-ablations` | `src/contact_rl/scripts/aggregate_ablations.py` | Phase 4: 3-seed `mean ± std` CSV, Markdown & LaTeX (`booktabs`) tables |
+| `contact-sim2sim` | `src/contact_rl/scripts/eval_sim2sim_cpu.py` | Phase 5: Zero-shot C-MuJoCo Cross-Solver, 160 Spring-Damper Tiles, pushes, payloads, live 5-gait switch |
+| `contact-diagnose` | `src/contact_rl/scripts/diagnose.py` | Updated with `JournalMetricsTracker` (CoT, Peak Torque, Impact Force, Lateral Drift, Foot-Pulling Osc, Stance Chatter) + checkpoint architecture auto-detection |
+
+---
+
+## 5. How to Run on Your GPU VPS (Priority Order)
+
+See `scripts/journal/README.md` for full details:
+```bash
+git clone --branch v14-journal-suite https://github.com/KEHSANN/gemini.git
+cd gemini
+uv sync --extra cu128 --python 3.12 --frozen
+export UV_NO_SYNC=1
+uv run --no-sync python scripts/patches/patch_mujoco_warp_sensor.py
+
+# Step 1 (Highest scientific impact): Phase 1 + Baseline 1 (3 seeds from model_7800.pt)
+BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step1_estimator_and_ablations.sh
+
+# Step 2 (Fix Fig. 6 & Jump Downhill + Non-planar/Heterogeneous + Baselines 2-3)
+BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step2_dynsink_and_hetero.sh
+
+# Step 3 (Replace real hardware with C-MuJoCo Cross-Solver & 160 Mechanical Spring-Damper Tiles)
+CKPT=/path/to/best.pt bash scripts/journal/step3_sim2sim_validation.sh
+```
+
+---
+
+## 6. Continuation Prompt for Any Future AI Assistant
+
+If you hand this GitHub URL (`https://github.com/KEHSANN/gemini/tree/v14-journal-suite`) to another AI assistant (for example, on your GPU server to run experiments, tune hyperparameters after seeing GPU curves, or draft the journal manuscript):
+
+> Inspect `HANDOFF_FOR_AI.md`, `docs/JOURNAL_UPGRADE_ROADMAP.md`, and `scripts/journal/README.md` on branch `v14-journal-suite` of `https://github.com/KEHSANN/gemini`. All 5 journal upgrade phases and 3 controlled ablation baselines are implemented and verified statically across dedicated branches (`exp/phase1-online-estimator`, `exp/phase2-3-heterogeneous-dynsink`, `exp/phase5-sim2sim-cross-solver`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator`). Preserve `uv.lock` (`export UV_NO_SYNC=1`), run the scripts under `scripts/journal/` in priority order (Steps 1 → 2 → 3), inspect the resulting CSVs/PNGs/TensorBoard metrics, and report/iterate on any runtime findings.

@@ -1034,6 +1034,8 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
 
   env_cfg = load_env_cfg(args.task, play=True)
   agent_cfg = load_rl_cfg(args.task)
+  from contact_rl.tasks.contact.rl.estimator_ppo import auto_match_actor_cfg_to_checkpoint
+  agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, snap_ckpt)
   env_cfg.scene.num_envs = total_envs
   env_cfg.episode_length_s = args.episode_s
   env_cfg.viewer.width = args.video_width

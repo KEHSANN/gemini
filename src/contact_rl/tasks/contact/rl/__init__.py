@@ -6,6 +6,7 @@ from .estimator_ppo import (
   EstimatorPPO,
   EstimatorRNNModel,
   adapt_legacy_actor_state_dict,
+  auto_match_actor_cfg_to_checkpoint,
   unscale_phi_hat,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
   "EstimatorPPO",
   "EstimatorRNNModel",
   "adapt_legacy_actor_state_dict",
+  "auto_match_actor_cfg_to_checkpoint",
   "unscale_phi_hat",
 ]

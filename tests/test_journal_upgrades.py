@@ -1,0 +1,190 @@
+"""Pure-Python + NumPy verification suite for all v14 Journal Upgrade math & utilities.
+
+Designed to run BOTH:
+  * Directly on a GPU-free laptop without torch/mujoco (`python tests/test_journal_upgrades.py`), AND
+  * Inside `pytest tests -q` on the Linux GPU VPS (including torch-specific checks).
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+import numpy as np
+
+# Allow direct execution via `python tests/test_journal_upgrades.py`
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "src") not in sys.path:
+  sys.path.insert(0, str(_ROOT / "src"))
+
+from contact_rl.scripts.aggregate_ablations import (  # noqa: E402
+  aggregate_methods,
+  format_latex_table,
+  format_markdown_table,
+)
+from contact_rl.scripts.eval_estimator_transition import (  # noqa: E402
+  compute_convergence_time_ms,
+)
+
+
+def test_sinusoidal_wave_height_and_normal_orthogonality() -> None:
+  """Phase 2: Verify exact analytical normal orthogonality and 20-deg peak slope."""
+  slope_max_deg = 20.0
+  wavelength = 4.0
+  k = 2.0 * math.pi / wavelength
+  amp = math.tan(math.radians(slope_max_deg)) / k
+  assert abs(amp - 0.23171) < 1e-3, f"Unexpected wave amplitude {amp}"
+
+  for az_deg in (0.0, 45.0, 90.0):
+    az = math.radians(az_deg)
+    ca, sa = math.cos(az), math.sin(az)
+    xs = np.linspace(-5.0, 5.0, 201)
+    ys = np.linspace(-3.0, 3.0, 201)
+    u = xs * ca + ys * sa
+    su = amp * k * np.cos(k * u)
+    sx, sy = su * ca, su * sa
+    inv = 1.0 / np.sqrt(sx * sx + sy * sy + 1.0)
+    n = np.stack([-sx * inv, -sy * inv, inv], axis=-1)
+
+    # Unit length everywhere
+    norms = np.linalg.norm(n, axis=-1)
+    assert np.allclose(norms, 1.0, atol=1e-7)
+
+    # Tangent along wave direction t = (ca, sa, su) must be orthogonal to n
+    t_wave = np.stack([np.full_like(su, ca), np.full_like(su, sa), su], axis=-1)
+    dots = np.sum(n * t_wave, axis=-1)
+    assert np.allclose(dots, 0.0, atol=1e-7)
+
+    # Peak inclination angle equals 20.0 deg
+    max_tilt_deg = math.degrees(float(np.max(np.arccos(np.clip(n[:, 2], -1.0, 1.0)))))
+    assert abs(max_tilt_deg - slope_max_deg) < 0.05
+
+
+def test_dynamic_sinkage_formula_bounds_and_scaling() -> None:
+  """Phase 3: Verify dynamic d_sink scales from nominal Trot (2.58 cm) to Jump (5.20 cm)."""
+  alpha, f_nom, d_max = 0.55, 55.0, 0.052
+
+  def d_sink_dyn(tc: float, fz: float) -> float:
+    return float(np.clip(alpha * max(tc - 0.025, 0.0) * (fz / f_nom), 0.0, d_max))
+
+  # Rigid hard ground (tc = 0.020 <= 0.025) -> exactly 0.0
+  assert d_sink_dyn(0.020, 150.0) == 0.0
+  # Soft mat (tc = 0.072) under nominal 55 N load -> ~2.585 cm
+  assert abs(d_sink_dyn(0.072, 55.0) - 0.02585) < 1e-5
+  # Soft mat (tc = 0.072) under Jump downhill impact 125 N -> clipped to d_max = 5.2 cm
+  assert abs(d_sink_dyn(0.072, 125.0) - 0.052) < 1e-7
+  # Dynamic allowance strictly exceeds legacy 2.8 cm cap under heavy 95 N landing load
+  assert d_sink_dyn(0.072, 95.0) > 0.028
+
+
+def test_estimator_convergence_time_ms() -> None:
+  """Phase 1: Verify settling/convergence time metric in milliseconds."""
+  t_s = np.arange(0.0, 5.0, 0.02)
+  t_cross = 2.0
+  y_true = np.where(t_s >= t_cross, 20.0, 0.0)
+  # Exponential step response with tau = 0.15 s -> hits within 3 deg of 20 deg at ~285 ms
+  y_est = np.where(t_s >= t_cross, 20.0 * (1.0 - np.exp(-(t_s - t_cross) / 0.15)), 0.0)
+  conv_ms = compute_convergence_time_ms(t_s, y_true, y_est, t_cross, tol_abs=3.0, sustain_steps=5)
+  assert 260.0 <= conv_ms <= 320.0, f"Unexpected convergence time {conv_ms} ms"
+
+
+def test_multi_seed_ablation_aggregator() -> None:
+  """Phase 4: Verify 3-seed mean +- std aggregation and LaTeX/Markdown export."""
+  with tempfile.TemporaryDirectory() as tmp:
+    tmp_p = Path(tmp)
+    paths_a, paths_b = [], []
+    for idx, (prom_a, cot_a, prom_b, cot_b) in enumerate(
+      [(99.5, 0.42, 62.0, 0.78), (99.7, 0.40, 65.0, 0.74), (99.6, 0.44, 60.0, 0.80)]
+    ):
+      pa = tmp_p / f"ours_s{idx}.csv"
+      pb = tmp_p / f"paper_s{idx}.csv"
+      for p, prom, cot in [(pa, prom_a, cot_a), (pb, prom_b, cot_b)]:
+        with open(p, "w", newline="", encoding="utf-8") as f:
+          w = csv.DictWriter(
+            f,
+            fieldnames=[
+              "condition_key",
+              "gait",
+              "promote_rate_pct",
+              "survival_rate_pct",
+              "tracking_error_cm",
+              "contact_location_error_cm",
+              "hamming_error",
+              "cot",
+              "peak_torque_nm",
+              "landing_impact_force_n",
+              "lateral_drift_cm",
+              "foot_pulling_force_osc_n",
+              "stance_chatter_hz",
+            ],
+          )
+          w.writeheader()
+          w.writerow({
+            "condition_key": "07_slope20_down_soft",
+            "gait": "jump",
+            "promote_rate_pct": prom,
+            "survival_rate_pct": 99.9,
+            "tracking_error_cm": 7.5,
+            "contact_location_error_cm": 4.1,
+            "hamming_error": 0.48,
+            "cot": cot,
+            "peak_torque_nm": 28.5,
+            "landing_impact_force_n": 110.0,
+            "lateral_drift_cm": 3.2,
+            "foot_pulling_force_osc_n": 12.4,
+            "stance_chatter_hz": 0.15,
+          })
+      paths_a.append(pa)
+      paths_b.append(pb)
+
+    summary = aggregate_methods([("Ours", paths_a), ("PaperRewards", paths_b)])
+    assert abs(summary[0]["promote_rate_pct_mean"] - 99.6) < 1e-6
+    assert abs(summary[0]["promote_rate_pct_std"] - 0.1) < 1e-6
+    md = format_markdown_table(summary)
+    tex = format_latex_table(summary)
+    assert "99.60 ± 0.10" in md
+    assert "\\begin{table*}" in tex and "$99.60 \\pm 0.10$" in tex
+
+
+def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
+  """Phase 1 (torch-optional): Verify 256->261 zero-shock weight migration."""
+  try:
+    import torch
+    import torch.nn as nn
+  except ImportError:
+    return
+
+  from contact_rl.tasks.contact.rl.estimator_ppo import adapt_legacy_actor_state_dict
+
+  class DummyActor(nn.Module):
+    def __init__(self) -> None:
+      super().__init__()
+      self.mlp = nn.Sequential(nn.Linear(261, 512), nn.ELU(), nn.Linear(512, 12))
+      self.estimator = nn.Sequential(nn.Linear(256, 64), nn.ELU(), nn.Linear(64, 5))
+
+  actor = DummyActor()
+  legacy_w0 = torch.randn(512, 256)
+  legacy_sd = {
+    "mlp.0.weight": legacy_w0.clone(),
+    "mlp.0.bias": torch.randn(512),
+    "mlp.2.weight": torch.randn(12, 512),
+    "mlp.2.bias": torch.randn(12),
+  }
+  adapted, changed = adapt_legacy_actor_state_dict(actor, legacy_sd)
+  assert changed is True
+  assert adapted["mlp.0.weight"].shape == (512, 261)
+  assert torch.allclose(adapted["mlp.0.weight"][:, :256], legacy_w0)
+  assert torch.allclose(adapted["mlp.0.weight"][:, 256:], torch.zeros(512, 5))
+  actor.load_state_dict(adapted, strict=True)
+
+
+if __name__ == "__main__":
+  test_sinusoidal_wave_height_and_normal_orthogonality()
+  test_dynamic_sinkage_formula_bounds_and_scaling()
+  test_estimator_convergence_time_ms()
+  test_multi_seed_ablation_aggregator()
+  test_legacy_actor_state_dict_adaptation_if_torch_installed()
+  print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")

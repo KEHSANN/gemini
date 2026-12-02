@@ -106,6 +106,86 @@ def adapt_legacy_actor_state_dict(
   return adapted, was_adapted
 
 
+def auto_match_actor_cfg_to_checkpoint(agent_cfg: Any, ckpt_path: str | Any) -> Any:
+  """Inspect a checkpoint's ``actor_state_dict`` and align ``agent_cfg.actor``
+  (and ``agent_cfg.algorithm``) automatically so evaluating either a legacy v13
+  256-dim ``RNNModel`` or a v14 ``EstimatorRNNModel`` checkpoint never fails
+  due to ``--task`` mismatch.
+  """
+  from contact_rl.tasks.contact.config.go2.rl_cfg import (
+    RslRlEstimatorPpoAlgorithmCfg,
+    RslRlEstimatorRnnModelCfg,
+    RslRlRnnModelCfg,
+  )
+  from mjlab.rl import RslRlPpoAlgorithmCfg
+
+  raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+  actor_sd = raw.get("actor_state_dict") or {}
+  if not actor_sd:
+    return agent_cfg
+
+  has_est = any(k.startswith("estimator.") for k in actor_sd)
+  w0 = actor_sd.get("mlp.0.weight")
+  rnn_h = int(getattr(agent_cfg.actor, "rnn_hidden_dim", 256))
+  inject = bool(w0 is not None and w0.ndim == 2 and w0.shape[1] > rnn_h)
+
+  if has_est and not isinstance(agent_cfg.actor, RslRlEstimatorRnnModelCfg):
+    agent_cfg.actor = RslRlEstimatorRnnModelCfg(
+      hidden_dims=agent_cfg.actor.hidden_dims,
+      activation=agent_cfg.actor.activation,
+      obs_normalization=agent_cfg.actor.obs_normalization,
+      distribution_cfg=agent_cfg.actor.distribution_cfg,
+      rnn_type=getattr(agent_cfg.actor, "rnn_type", "gru"),
+      rnn_hidden_dim=rnn_h,
+      rnn_num_layers=getattr(agent_cfg.actor, "rnn_num_layers", 1),
+      estimator_dim=ESTIMATOR_DIM,
+      estimator_hidden_dims=(64,),
+      inject_estimate_into_actor=inject,
+    )
+    if not isinstance(agent_cfg.algorithm, RslRlEstimatorPpoAlgorithmCfg):
+      agent_cfg.algorithm = RslRlEstimatorPpoAlgorithmCfg(
+        value_loss_coef=agent_cfg.algorithm.value_loss_coef,
+        use_clipped_value_loss=agent_cfg.algorithm.use_clipped_value_loss,
+        clip_param=agent_cfg.algorithm.clip_param,
+        entropy_coef=agent_cfg.algorithm.entropy_coef,
+        num_learning_epochs=agent_cfg.algorithm.num_learning_epochs,
+        num_mini_batches=agent_cfg.algorithm.num_mini_batches,
+        learning_rate=agent_cfg.algorithm.learning_rate,
+        schedule=agent_cfg.algorithm.schedule,
+        gamma=agent_cfg.algorithm.gamma,
+        lam=agent_cfg.algorithm.lam,
+        desired_kl=agent_cfg.algorithm.desired_kl,
+        max_grad_norm=agent_cfg.algorithm.max_grad_norm,
+        normalize_advantage_per_mini_batch=agent_cfg.algorithm.normalize_advantage_per_mini_batch,
+      )
+  elif (not has_est) and isinstance(agent_cfg.actor, RslRlEstimatorRnnModelCfg):
+    agent_cfg.actor = RslRlRnnModelCfg(
+      hidden_dims=agent_cfg.actor.hidden_dims,
+      activation=agent_cfg.actor.activation,
+      obs_normalization=agent_cfg.actor.obs_normalization,
+      distribution_cfg=agent_cfg.actor.distribution_cfg,
+      rnn_type=agent_cfg.actor.rnn_type,
+      rnn_hidden_dim=rnn_h,
+      rnn_num_layers=agent_cfg.actor.rnn_num_layers,
+    )
+    agent_cfg.algorithm = RslRlPpoAlgorithmCfg(
+      value_loss_coef=agent_cfg.algorithm.value_loss_coef,
+      use_clipped_value_loss=agent_cfg.algorithm.use_clipped_value_loss,
+      clip_param=agent_cfg.algorithm.clip_param,
+      entropy_coef=agent_cfg.algorithm.entropy_coef,
+      num_learning_epochs=agent_cfg.algorithm.num_learning_epochs,
+      num_mini_batches=agent_cfg.algorithm.num_mini_batches,
+      learning_rate=agent_cfg.algorithm.learning_rate,
+      schedule=agent_cfg.algorithm.schedule,
+      gamma=agent_cfg.algorithm.gamma,
+      lam=agent_cfg.algorithm.lam,
+      desired_kl=agent_cfg.algorithm.desired_kl,
+      max_grad_norm=agent_cfg.algorithm.max_grad_norm,
+      normalize_advantage_per_mini_batch=agent_cfg.algorithm.normalize_advantage_per_mini_batch,
+    )
+  return agent_cfg
+
+
 def _build_estimator_head(
   in_dim: int,
   hidden_dims: tuple[int, ...] | list[int],

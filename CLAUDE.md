@@ -168,3 +168,23 @@ Treat numbers (time per iteration, reward curves) as things to measure.
 No sim-to-real / Unitree SDK deployment code. `exported/policy.onnx` plus a
 re-implementation of the observation pipeline (GaitPlanner + joint state + foot
 forward kinematics) would be needed on the real robot.
+
+## 11. v14 Journal Upgrade Suite (Phases 1–5)
+
+On branch `v14-journal-suite` (see `HANDOFF_FOR_AI.md` and
+`docs/JOURNAL_UPGRADE_ROADMAP.md`), the codebase adds:
+* `src/contact_rl/tasks/contact/rl/estimator_ppo.py`: Phase 1 `EstimatorRNNModel`
+  (256 -> 64 -> 5 online estimator head + zero-shock `256 -> 261` legacy checkpoint
+  migration + checkpoint architecture auto-matcher) and `EstimatorPPO`.
+* `src/contact_rl/tasks/contact/mdp/terrains.py` + `contact_command.py` + `events.py`:
+  Phase 2 independent per-foot height/normal queries, `HfUndulatingSinusoidalTerrainCfg`,
+  `SplitStiffnessTerrainCfg`, `StepChangeStiffnessTerrainCfg`, and 50 Hz
+  `update_spatial_foot_compliance`; Phase 3 force-dependent dynamic `d_sink_dyn,i`
+  and curriculum command duration `S: [0.34, 0.36] -> [0.25, 0.55]`.
+* `src/contact_rl/utils/journal_metrics.py` + `scripts/aggregate_ablations.py`:
+  Phase 4 controlled ablations (`PaperRewards`, `NoSinkForgive`, `NoEstimator`)
+  and `CoT`, peak torque, landing impact force, lateral drift, and foot-pulling
+  instability metrics (`mean ± std` LaTeX tables).
+* `src/contact_rl/scripts/eval_sim2sim_cpu.py`: Phase 5 standalone C-MuJoCo CPU
+  cross-solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay, 160-tile mechanical
+  spring-damper bed, `30–60 N` pushes, `+2..5 kg` payload, and live 5-gait switching.

@@ -24,8 +24,16 @@ for the paper/code gap analysis.
 
 | Task id | What |
 | --- | --- |
-| `Mjlab-Contact-Flat-Unitree-Go2` | Default. Actor observations include IMU (base angular velocity, projected gravity) and running observation normalisation is on for actor *and* critic. Runs under `runs/go2_contact/`. |
-| `Mjlab-Contact-Flat-Unitree-Go2-Improved` | Same configuration as the default task; only the run directory differs (`runs/go2_contact_improved/`). |
+| `Mjlab-Contact-Flat-Unitree-Go2` | Flat terrain baseline. Actor observations include IMU (base angular velocity, projected gravity) and running observation normalisation is on for actor *and* critic. Runs under `runs/go2_contact/`. |
+| `Mjlab-Contact-Flat-Unitree-Go2-Improved` | Same configuration as the default flat task; separate run directory (`runs/go2_contact_improved/`). |
+| `Mjlab-Contact-SlopeSoft-Unitree-Go2` | v13 0–20° sloped + soft compliant ground baseline (`model_28100`). |
+| `Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2` | **v14 Journal (Phases 1+3):** Online Terrain/Compliance Estimator + Dynamic $d_{\text{sink,dyn},i}$ + curriculum $S \in [0.25, 0.55]$. |
+| `Mjlab-Contact-Hetero-Journal-Unitree-Go2` | **v14 Journal Full (Phases 1+2+3):** Undulating 20° waves + Split-Stiffness + Step-Change Stiffness + Online Estimator + Dynamic $d_{\text{sink}}$. |
+| `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` | **Phase 4 Baseline 1:** Pure L4DC-2026 rewards on our exact SlopeSoft curriculum & 99-dim Critic. |
+| `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` | **Phase 4 Baseline 2:** Ours w/o Sink Forgiveness ($d_{\text{sink}}=0$, `calf2` penalized). |
+| `Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2` | **Phase 4 Baseline 3:** Heterogeneous environment w/o Online Estimator. |
+
+> **Journal Upgrade Suite (`v14-journal-suite`)**: See [`HANDOFF_FOR_AI.md`](HANDOFF_FOR_AI.md), [`docs/JOURNAL_UPGRADE_ROADMAP.md`](docs/JOURNAL_UPGRADE_ROADMAP.md), and [`scripts/journal/README.md`](scripts/journal/README.md) for the complete 5-phase engineering roadmap, dedicated comparison branches, and turn-key GPU VPS runner scripts.
 
 ### The contact goal
 
