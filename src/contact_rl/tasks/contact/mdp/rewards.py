@@ -176,6 +176,59 @@ def contact_detach(
   return ((1.0 + xy_guide_weight * k_arc) * detach.float()).sum(dim=1)
 
 
+# ---------------------------------------------------------------------------
+# Phase 4 Baseline 1: Pure L4DC-2026 Paper Rewards (Omar & Khadiv, Eq. 1-3)
+# Raw Euclidean foot-to-goal distance, NO 3D cycloidal arch, NO in-air gate,
+# NO sinkage forgiveness d_sink, NO ascending XY/Z detach guide.
+# ---------------------------------------------------------------------------
+
+
+def paper_contact_reach(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  sensor_name: str,
+  sigma_sq: float = 0.06,
+  kernel: str = "l2",
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Pure paper Eq. 1: ``exp(-||p1 - p_act||_2 / sigma^2) * 1[I^con_1=0 & s<=delta]``."""
+  term, _, reach, _, _ = _phase_inputs(env, command_name, sensor_name, asset_cfg)
+  asset: Entity = env.scene[asset_cfg.name]
+  foot = asset.data.site_pos_w[:, term.foot_site_ids, :]  # [N, 4, 3]
+  raw_dist = torch.norm(term.goal_pos_w[:, :, 0, :] - foot, dim=-1)
+  return (proximity_kernel(raw_dist, sigma_sq, kernel) * reach.float()).sum(dim=1)
+
+
+def paper_contact_hold(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  sensor_name: str,
+  hold_alpha: float = 1.5,
+  sigma_sq: float = 0.06,
+  kernel: str = "l2",
+  hold_base: float = 1.0,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Pure paper Eq. 2: ``(1 + alpha * exp(-||p1 - p_act||_2 / sigma^2)) * 1[I^con=I^act=1]``."""
+  term, _, _, hold, _ = _phase_inputs(env, command_name, sensor_name, asset_cfg)
+  asset: Entity = env.scene[asset_cfg.name]
+  foot = asset.data.site_pos_w[:, term.foot_site_ids, :]
+  raw_dist = torch.norm(term.goal_pos_w[:, :, 0, :] - foot, dim=-1)
+  k = proximity_kernel(raw_dist, sigma_sq, kernel)
+  return ((hold_base + hold_alpha * k) * hold.float()).sum(dim=1)
+
+
+def paper_contact_detach(
+  env: ManagerBasedRlEnv,
+  command_name: str,
+  sensor_name: str,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Pure paper Eq. 3: ``1[I^con_1=0 & I^act=0 & s > delta]``."""
+  _, _, _, _, detach = _phase_inputs(env, command_name, sensor_name, asset_cfg)
+  return detach.float().sum(dim=1)
+
+
 def contact_foot_clearance(
   env: ManagerBasedRlEnv,
   command_name: str,
@@ -317,9 +370,10 @@ def undesired_contact_count(env: ManagerBasedRlEnv, sensor_name: str) -> torch.T
 def base_height_below(
   env: ManagerBasedRlEnv,
   target: float = 0.25,
+  allow_soft_sink: bool = True,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """One-sided, linear: ``max(target - (z_base - z_surface), 0)``."""
+  """One-sided, linear: ``max(target - (z_base - z_surface + d_sink), 0)``."""
   asset: Entity = env.scene[asset_cfg.name]
   pos = asset.data.root_link_pos_w
   z = pos[:, 2]
@@ -327,8 +381,15 @@ def base_height_below(
   if cm is not None and "contact" in getattr(cm, "active_terms", ()):
     term = cm.get_term("contact")
     if hasattr(term, "surface_height_at"):
-      soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028)
-      z = z - term.surface_height_at(pos[:, :2]) + soft_sink
+      z_surf = term.surface_height_at(pos[:, :2])
+      if allow_soft_sink:
+        if hasattr(term, "compute_foot_sink_allowance"):
+          soft_sink = term.compute_foot_sink_allowance().max(dim=1).values
+        else:
+          soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028)
+      else:
+        soft_sink = 0.0
+      z = z - z_surf + soft_sink
   return torch.clamp(target - z, min=0.0)
 
 
@@ -342,6 +403,13 @@ def base_tilt_l2(
   cm = getattr(env, "command_manager", None)
   if cm is not None and "contact" in getattr(cm, "active_terms", ()):
     term = cm.get_term("contact")
+    if hasattr(term, "effective_support_normal_w") and hasattr(asset.data, "heading_w"):
+      n_w = term.effective_support_normal_w()
+      yaw = asset.data.heading_w
+      c, s = torch.cos(yaw), torch.sin(yaw)
+      nx_b = c * n_w[:, 0] + s * n_w[:, 1]
+      ny_b = -s * n_w[:, 0] + c * n_w[:, 1]
+      return torch.square(g[:, 0] + nx_b) + torch.square(g[:, 1] + ny_b)
     if hasattr(term, "env_normals") and hasattr(asset.data, "heading_w"):
       n_w = term.env_normals
       yaw = asset.data.heading_w
@@ -356,6 +424,7 @@ def knee_height_below(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg,
   min_height: float = 0.08,
+  allow_soft_sink: bool = True,
 ) -> torch.Tensor:
   """Dense anti-kneeling penalty (slope- and soft-ground aware), summed over legs."""
   asset: Entity = env.scene[asset_cfg.name]
@@ -365,6 +434,13 @@ def knee_height_below(
   if cm is not None and "contact" in getattr(cm, "active_terms", ()):
     term = cm.get_term("contact")
     if hasattr(term, "surface_height_at"):
-      soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028).unsqueeze(-1)
-      z = z - term.surface_height_at(pos[:, :, :2]) + soft_sink
+      z_surf = term.surface_height_at(pos[:, :, :2])
+      if allow_soft_sink:
+        if hasattr(term, "compute_foot_sink_allowance"):
+          soft_sink = term.compute_foot_sink_allowance()
+        else:
+          soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028).unsqueeze(-1)
+      else:
+        soft_sink = 0.0
+      z = z - z_surf + soft_sink
   return (torch.clamp(min_height - z, min=0.0) / min_height).sum(dim=1)

@@ -108,6 +108,15 @@ class ContactGoalCommand(CommandTerm):
     # Per-environment ground compliance state [N, 2]: (timeconst, dmin),
     # populated by randomize_ground_compliance (defaults to hard ground).
     self.ground_compliance = torch.tensor([[0.02, 0.90]], device=dev).expand(N, 2).clone()
+    # Per-environment damping ratio solref[1] [N] and per-foot compliance
+    # [N, 4, 4]: (timeconst, dampratio, dmin, width) for (FL, FR, RL, RR).
+    self.ground_dampratio = torch.ones(N, device=dev)
+    self.foot_compliance = (
+      torch.tensor([0.02, 1.00, 0.90, 0.023], device=dev)
+      .view(1, 1, 4)
+      .expand(N, NUM_FEET, 4)
+      .clone()
+    )
 
     # Goal buffers (world frame).
     self._goal_pos_w = torch.zeros(N, NUM_FEET, NUM_SWITCHES, 3, device=dev)
@@ -195,6 +204,15 @@ class ContactGoalCommand(CommandTerm):
     dx = xy_w[..., 0] - ox
     dy = xy_w[..., 1] - oy
     return oz - (nx * dx + ny * dy) / nz
+
+  def effective_support_normal_w(
+    self, env_ids: torch.Tensor | None = None
+  ) -> torch.Tensor:
+    """Return effective unit terrain normal ``[n, 3]`` under the robot."""
+    if env_ids is None:
+      return self.env_normals
+    ids_long = env_ids.to(device=self.device, dtype=torch.long)
+    return self.env_normals[ids_long]
 
   def stance_adjusted_foot_dist(self, foot_w: torch.Tensor) -> torch.Tensor:
     """3D distance ``[N, 4]`` from ``foot_w [N, 4, 3]`` to current goal ``p1``,

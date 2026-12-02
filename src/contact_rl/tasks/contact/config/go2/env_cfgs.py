@@ -8,7 +8,8 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg
-from mjlab.managers.observation_manager import ObservationTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.terrains import TerrainEntityCfg
@@ -148,6 +149,18 @@ def unitree_go2_slope_soft_env_cfg(
     func=mdp.terrain_and_compliance_privileged,
     params={"command_name": COMMAND_NAME},
   )
+  # Phase 1: Privileged supervised target phi_true_t = (nx_b, ny_b, nz_b, tc/0.08, dr)
+  # stored separately in RolloutStorage; NEVER exposed to the 87-dim Actor!
+  cfg.observations["estimator_target"] = ObservationGroupCfg(
+    terms={
+      "phi_true": ObservationTermCfg(
+        func=mdp.estimator_target_privileged,
+        params={"command_name": COMMAND_NAME},
+      ),
+    },
+    concatenate_terms=True,
+    enable_corruption=False,
+  )
 
   # 3. Slope-aware root reset (spawns at exact sloped Z + h0/nz + normal orientation).
   cfg.events["reset_base"] = EventTermCfg(
@@ -200,5 +213,57 @@ def unitree_go2_slope_soft_env_cfg(
   cfg.sim.njmax = 180
   cfg.sim.mujoco.iterations = 10
   cfg.sim.mujoco.ls_iterations = 16
+
+  return cfg
+
+
+def unitree_go2_ablation_paper_rewards_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Phase 4 — Baseline 1: Pure L4DC-2026 Paper Rewards on OUR exact SlopeSoft
+  terrain, curriculum, ground compliance randomization, and 99-dim Asymmetric Critic.
+
+  Removes:
+    * 3D cycloidal swing arch & in-air gate (replaces with raw Euclidean Eq. 1)
+    * Soft-ground sinkage forgiveness ``d_sink`` in hold, base_height, knee_height
+    * ``premature_contact`` penalty and ``foot_clearance`` reward
+    * ``calf2_collision`` exemption (uses full ``_ILLEGAL_GEOMS``)
+  """
+  cfg = unitree_go2_slope_soft_env_cfg(play=play)
+
+  # Restore strict _ILLEGAL_GEOMS (no calf2 exemption)
+  new_sensors = []
+  for s_cfg in cfg.scene.sensors or ():
+    if s_cfg.name == ILLEGAL_CONTACT_SENSOR_NAME:
+      s_cfg = replace(
+        s_cfg,
+        primary=ContactMatch(mode="geom", pattern=_ILLEGAL_GEOMS, entity="robot"),
+      )
+    new_sensors.append(s_cfg)
+  cfg.scene.sensors = tuple(new_sensors)
+
+  contact_params = {"command_name": COMMAND_NAME, "sensor_name": FEET_SENSOR_NAME}
+  cfg.rewards["reach"] = RewardTermCfg(
+    func=mdp.paper_contact_reach,
+    weight=2.0,
+    params={**contact_params, "sigma_sq": 0.06, "kernel": "l2"},
+  )
+  cfg.rewards["hold"] = RewardTermCfg(
+    func=mdp.paper_contact_hold,
+    weight=2.0,
+    params={**contact_params, "hold_alpha": 1.5, "hold_base": 1.0, "sigma_sq": 0.06, "kernel": "l2"},
+  )
+  cfg.rewards["detach"] = RewardTermCfg(
+    func=mdp.paper_contact_detach,
+    weight=0.8,
+    params=dict(contact_params),
+  )
+  cfg.rewards.pop("premature_contact", None)
+  cfg.rewards.pop("foot_clearance", None)
+
+  if "base_height_below" in cfg.rewards:
+    cfg.rewards["base_height_below"].params["allow_soft_sink"] = False
+  if "knee_height" in cfg.rewards:
+    cfg.rewards["knee_height"].params["allow_soft_sink"] = False
 
   return cfg

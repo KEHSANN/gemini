@@ -21,6 +21,7 @@ from .events import (  # noqa: F401
   reset_root_state_on_terrain,
 )
 from .observations import (  # noqa: F401
+  estimator_target_privileged,
   feet_to_goal_distance,
   foot_contact_state,
   terrain_and_compliance_privileged,
@@ -45,6 +46,9 @@ from .rewards import (  # noqa: F401
   goal_discovery_bonus,
   joint_deviation_l2,
   knee_height_below,
+  paper_contact_detach,
+  paper_contact_hold,
+  paper_contact_reach,
   premature_swing_contact,
   undesired_contact_count,
 )

@@ -90,8 +90,14 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
   def _set_actor_trainable(self, trainable: bool) -> None:
     actor = getattr(self.alg, "actor", None) or getattr(self.alg, "actor_critic", None)
     if actor is not None:
-      for p in actor.parameters():
-        p.requires_grad_(trainable)
+      for name, p in actor.named_parameters():
+        # During Critic warmup (trainable=False), keep the online terrain/compliance
+        # estimator head trainable so it warms up alongside Critic without perturbing
+        # the pretrained GRU + action MLP weights.
+        if not trainable and name.startswith("estimator."):
+          p.requires_grad_(True)
+        else:
+          p.requires_grad_(trainable)
 
   def _restore_curriculum_state(self, raw_ckpt: dict, loaded_it: int) -> None:
     """Restore ``terrain_levels`` and ``terrain_types`` when resuming a same-task
@@ -134,9 +140,10 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
         term.refresh_env_origins(torch.arange(n, device=dev, dtype=torch.long))
 
   def load_for_resume(self, path: str | Path, map_location: str | None = None) -> int:
-    """Load full training state if Critic shape matches; if Critic observation
-    dimension changed (e.g. transferring from Flat to SlopeSoft), load 100% of
-    the trained Actor weights (strict=True) and enable Critic warmup."""
+    """Load full training state if shapes & optimizer match; if transferring from
+    a legacy checkpoint (e.g. Flat 94-dim Critic ``model_7800.pt`` or SlopeSoft
+    256-dim Actor ``model_28100.pt`` into Phase 1 ``EstimatorRNNModel``), load
+    100% of compatible weights and run Critic/Estimator warmup."""
     path = Path(path).resolve()
     ckpt.validate_checkpoint(path)
     loc = map_location or self.device
@@ -148,7 +155,25 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
       self._resume_source = path
       self._restore_curriculum_state(raw, loaded_it)
       return loaded_it
-    except RuntimeError as err:
+    except (RuntimeError, ValueError) as err:
+      # Try preserving BOTH Actor and Critic when only optimizer param groups changed
+      # (e.g. upgrading SlopeSoft model_28100.pt -> EstimatorRNNModel).
+      try:
+        self.load(str(path), load_cfg={"actor": True, "critic": True}, strict=True, map_location=loc)
+        loaded_it = int(raw.get("iter", 0))
+        self.current_learning_iteration = loaded_it + 1
+        self._resume_source = path
+        self._restore_curriculum_state(raw, loaded_it)
+        self._critic_warmup_remaining = max(CRITIC_WARMUP_ITERS // 2, 20)
+        print(
+          f"[INFO] Loaded Actor + Critic weights with fresh optimizer ({err}); "
+          f"warming up Estimator head for {self._critic_warmup_remaining} iterations...",
+          flush=True,
+        )
+        return loaded_it
+      except (RuntimeError, ValueError):
+        pass
+
       print(
         f"[INFO] Full-state load reported shape mismatch ({err}). "
         f"Loading trained Actor weights only (strict=True) and training Critic from scratch "
@@ -197,6 +222,13 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
       "training/learning_rate": float(kw.get("learning_rate", float("nan"))),
       "training/value_loss": float(loss.get("value", float("nan"))),
       "training/surrogate_loss": float(loss.get("surrogate", float("nan"))),
+      "training/estimator_loss": float(loss.get("estimator", float("nan"))),
+      "training/estimator_slope_rmse_deg": float(
+        loss.get("estimator_slope_rmse_deg", float("nan"))
+      ),
+      "training/estimator_tc_rmse_ms": float(
+        loss.get("estimator_tc_rmse_ms", float("nan"))
+      ),
     }
     r = self._mean_reward()
     if r is not None:

@@ -375,6 +375,13 @@ def apply_diagnostic_batch(
   env.sim.model.geom_friction[env_grid, geom_grid, 0] = 0.85
   term.ground_compliance[:, 0] = cond.timeconst
   term.ground_compliance[:, 1] = cond.dmin
+  if hasattr(term, "ground_dampratio"):
+    term.ground_dampratio[:] = cond.dampratio
+  if hasattr(term, "foot_compliance"):
+    term.foot_compliance[:, :, 0] = cond.timeconst
+    term.foot_compliance[:, :, 1] = cond.dampratio
+    term.foot_compliance[:, :, 2] = cond.dmin
+    term.foot_compliance[:, :, 3] = cond.width
 
   # 3. Assign per-environment gait, command duration S, stride, and heading_off
   pl = term.planner
@@ -971,11 +978,15 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
 
   import contact_rl
   contact_rl.require_tasks()
-  from contact_rl.tasks.contact.contact_env_cfg import ILLEGAL_CONTACT_SENSOR_NAME
+  from contact_rl.tasks.contact.contact_env_cfg import (
+    FEET_SENSOR_NAME,
+    ILLEGAL_CONTACT_SENSOR_NAME,
+  )
   from contact_rl.tasks.contact.mdp import ContactGoalCommand
   from contact_rl.tasks.contact.mdp.planning import GAITS, unit
   from contact_rl.utils import checkpoints as ck
   from contact_rl.utils import runtime as rt
+  from contact_rl.utils.journal_metrics import JournalMetricsTracker
   from contact_rl.utils.policy_state import reset_recurrent_state
   from contact_rl.utils.video import StreamingVideoWriter, find_ffmpeg
 
@@ -1053,7 +1064,9 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
     robot = term.robot
     pl = term.planner
     tm = env.termination_manager
+    feet_sensor = env.scene[FEET_SENSOR_NAME]
     illegal_sensor = env.scene[ILLEGAL_CONTACT_SENSOR_NAME]
+    journal_metrics = JournalMetricsTracker(env, robot, feet_sensor, env.step_dt)
     fps = 1.0 / env.step_dt
     max_steps = int(round(args.episode_s / env.step_dt))
     video_steps = min(max_steps, int(round(args.video_seconds / env.step_dt)))
@@ -1067,6 +1080,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
 
       for cond in CONDITIONS:
         apply_diagnostic_batch(env, term, cond, gname, vx_vy_pairs, durations_per_env)
+        journal_metrics.reset()
         reset_recurrent_state(policy)
         obs = venv.get_observations()
 
@@ -1113,6 +1127,15 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
             i_act = term.actual_contact()
             dist_3d = term.stance_adjusted_foot_dist(term.foot_pos_w())  # [N, 4]
             in_c = ((i_con > 0.5) & (i_act > 0.5)).float()
+            travel_dir = unit(pl.ref_yaw + pl.heading_off)
+            journal_metrics.update(
+              active_mask=active,
+              i_con=i_con,
+              i_act=i_act,
+              foot_err_m=dist_3d,
+              ref_xy=pl.ref_xy,
+              travel_dir=travel_dir,
+            )
 
             sum_track += active.float() * dist_3d.mean(dim=1)
             sum_hamming += active.float() * (i_con - i_act).abs().sum(dim=1)
@@ -1232,6 +1255,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
         top_blocker, top_b_val = max(blockers, key=lambda x: x[1])
         blocker_str = "None (Promotes!)" if prom_pct >= 85.0 or top_b_val < 5.0 else f"{top_blocker} ({top_b_val:.0f}%)"
 
+        jm_summary = journal_metrics.summarize_slice(nom_slice)
         row_dict = {
           "condition_key": cond.key,
           "condition_title": cond.title,
@@ -1247,6 +1271,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
           "lin_vel_err_mps": round(float(mean_vel_e[nom_slice].mean().item()), 3),
           "yaw_rate_err_rps": round(float(mean_yaw_e[nom_slice].mean().item()), 3),
           "illegal_contact_pct": round(100.0 * float((sum_illegal[nom_slice] / denom[nom_slice]).mean().item()), 2),
+          **jm_summary,
           "blocked_fell_pct": round(b_fell_pct, 2),
           "blocked_track_pct": round(b_trk_pct, 2),
           "blocked_hamming_pct": round(b_ham_pct, 2),

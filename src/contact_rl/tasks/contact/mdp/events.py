@@ -250,6 +250,11 @@ def randomize_ground_compliance(
     if isinstance(term, ContactGoalCommand):
       term.ground_compliance[env_ids, 0] = tc
       term.ground_compliance[env_ids, 1] = dmin
+      if hasattr(term, "ground_dampratio"):
+        term.ground_dampratio[env_ids] = dratio
+      if hasattr(term, "foot_compliance"):
+        fc = torch.stack([tc, dratio, dmin, width], dim=-1).unsqueeze(1).expand(-1, 4, -1)
+        term.foot_compliance[env_ids] = fc
 
 
 def check_foot_ordering(
