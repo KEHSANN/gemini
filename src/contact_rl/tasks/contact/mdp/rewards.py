@@ -55,9 +55,12 @@ def _phase_inputs(
   foot = asset.data.site_pos_w[:, term.foot_site_ids, :]  # [N, 4, 3]
   dist = term.stance_adjusted_foot_dist(foot)  # [N, 4]
   i_act = (sensor.data.found > 0).float()
+  sw_dt = getattr(term, "current_switch_dt", None)
+  if sw_dt is None:
+    sw_dt = getattr(term, "custom_switch_dt", None)
   delta_eff = (
-    torch.minimum(torch.full_like(term.time_remaining, term.cfg.delta), 0.5 * term.custom_switch_dt)
-    if getattr(term, "custom_switch_dt", None) is not None
+    torch.minimum(torch.full_like(term.time_remaining, term.cfg.delta), 0.5 * sw_dt)
+    if sw_dt is not None
     else term.cfg.delta
   )
   reach, hold, detach = phase_masks(
@@ -68,13 +71,29 @@ def _phase_inputs(
   return term, dist, reach, hold, detach
 
 
+def _active_switch_dt(term: ContactGoalCommand) -> torch.Tensor | float:
+  """Return per-env active command duration ``S_i`` (supports Phase 3 duration curriculum)."""
+  sw_dt = getattr(term, "current_switch_dt", None)
+  if sw_dt is not None:
+    return torch.clamp(sw_dt, min=1e-4)
+  custom = getattr(term, "custom_switch_dt", None)
+  if custom is not None:
+    return torch.clamp(custom, min=1e-4)
+  return max(float(term.planner.switch_dt), 1e-4)
+
+
 def _continuous_yaw_target(term: ContactGoalCommand) -> tuple[torch.Tensor, torch.Tensor]:
   """Return (w_cmd [N], yaw_target [N]) continuously interpolated within the
   current switch so curved paths (``use_yaw_rate=True``) do not suffer from a
   staircase jump of ``w_cmd * switch_dt`` at switch boundaries."""
   pl = term.planner
   w_cmd = torch.where(pl.use_yaw_rate, pl.yaw_rate, torch.zeros_like(pl.yaw_rate))
-  dt_in_switch = torch.clamp(pl.switch_dt - term.time_remaining, min=0.0, max=pl.switch_dt)
+  sw_dt = _active_switch_dt(term)
+  dt_in_switch = torch.clamp(sw_dt - term.time_remaining, min=0.0)
+  if isinstance(sw_dt, torch.Tensor):
+    dt_in_switch = torch.minimum(dt_in_switch, sw_dt)
+  else:
+    dt_in_switch = torch.clamp(dt_in_switch, max=sw_dt)
   yaw_target = pl.ref_yaw + w_cmd * dt_in_switch
   return w_cmd, yaw_target
 
@@ -92,10 +111,7 @@ def _swing_reference_pos(
   goal = term.goal_pos_w[:, :, 0, :]  # [N, 4, 3]
   start_xy = getattr(pl, "prev_foot_xy", goal[:, :, :2])  # [N, 4, 2]
   s = torch.clamp(term.time_remaining, min=0.0)  # [N]
-  if getattr(term, "custom_switch_dt", None) is not None:
-    sw_dt = torch.clamp(term.custom_switch_dt, min=1e-4)
-  else:
-    sw_dt = max(float(pl.switch_dt), 1e-4)
+  sw_dt = _active_switch_dt(term)
   u = torch.clamp(1.0 - s / sw_dt, min=0.0, max=1.0).view(-1, 1, 1)  # [N, 1, 1]
 
   alpha = 0.5 * (1.0 - torch.cos(math.pi * u))  # [N, 1, 1], 0 -> 0.5 -> 1
@@ -296,7 +312,8 @@ def base_velocity_tracking(
   pl = term.planner
   asset: Entity = env.scene[asset_cfg.name]
   periods = pl._periods[pl.gait].float()
-  speed = pl.stride.mean(dim=1) / (periods * pl.switch_dt)
+  sw_dt = _active_switch_dt(term)
+  speed = pl.stride.mean(dim=1) / (periods * sw_dt)
 
   _, yaw_target = _continuous_yaw_target(term)
   travel_angle = yaw_target + pl.heading_off

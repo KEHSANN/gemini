@@ -12,10 +12,10 @@
 | Phase | Scope | Code Status | Branch(es) |
 | --- | --- | --- | --- |
 | **Phase 1** | Online Terrain & Compliance Estimator ($\hat{\phi}_t = (\hat{n}_x, \hat{n}_y, \hat{n}_z, \hat{t}_c, \hat{d}_r)$) + supervised PPO loss + Flat-Hard → 20° Soft transition evaluation | `[DONE]` | `v14-journal-suite`, `exp/phase1-online-estimator` |
-| **Phase 2** | Per-foot independent height/normal queries + Undulating Sinusoidal, Split-Stiffness, and Step-Change Stiffness terrains + evaluation/videos | `[PENDING]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
-| **Phase 3** | Dynamic force-dependent $d_{\text{sink,dyn},i}$, fix constant `0.35s` switch-dt bugs, curriculum expansion $S \in [0.25, 0.55]$, sinkage analyzer | `[PENDING]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
-| **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + CoT, Peak Torque, Landing Impact, Lateral Drift + 3-seed `mean ± std` LaTeX aggregator | `[PARTIAL: Baseline 1 + Metrics + Aggregator DONE; Baselines 2-3 PENDING]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
-| **Phase 5** | Zero-shot C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay + IMU noise, 160-tile Mechanical Compliant Spring-Damper Tiles, `30–60 N` pushes, `+2..+5 kg` payload, Live 5-Gait switching | `[PENDING]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
+| **Phase 2** | Per-foot independent height/normal queries + Undulating Sinusoidal, Split-Stiffness, and Step-Change Stiffness terrains + evaluation/videos | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
+| **Phase 3** | Dynamic force-dependent $d_{\text{sink,dyn},i}$, fix constant `0.35s` switch-dt bugs, curriculum expansion $S \in [0.25, 0.55]$, sinkage analyzer | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
+| **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + CoT, Peak Torque, Landing Impact, Lateral Drift + 3-seed `mean ± std` LaTeX aggregator | `[DONE]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
+| **Phase 5** | Zero-shot C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay + IMU noise, 160-tile Mechanical Compliant Spring-Damper Tiles, `30–60 N` pushes, `+2..+5 kg` payload, Live 5-Gait switching | `[IN PROGRESS]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
 
 ---
 

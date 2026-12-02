@@ -74,8 +74,13 @@ def terrain_levels_contact(
 
   # Ensure robots with straight translation commands actually progress across the patch.
   asset: Entity = env.scene[asset_cfg.name]
+  sw_dt = (
+    term.current_switch_dt[env_ids]
+    if getattr(term, "current_switch_dt", None) is not None
+    else term.planner.switch_dt
+  )
   v_cmd = term.planner.mean_stride(env_ids) / (
-    term.planner.period(env_ids) * term.planner.switch_dt
+    term.planner.period(env_ids) * sw_dt
   )
   straight_mask = (~term.planner.use_yaw_rate[env_ids]).float()
   expected_dist = v_cmd * (ep_len * env.step_dt) * straight_mask

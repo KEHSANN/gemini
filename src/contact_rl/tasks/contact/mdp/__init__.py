@@ -19,6 +19,7 @@ from .events import (  # noqa: F401
   randomize_ground_compliance,
   reset_joints_on_terrain,
   reset_root_state_on_terrain,
+  update_spatial_foot_compliance,
 )
 from .observations import (  # noqa: F401
   estimator_target_privileged,
@@ -53,6 +54,11 @@ from .rewards import (  # noqa: F401
   undesired_contact_count,
 )
 from .terrains import (  # noqa: F401
+  HETEROGENEOUS_EVAL_TERRAINS_CFG,
+  HETEROGENEOUS_SLOPE_SOFT_TERRAINS_CFG,
   SLOPE_SOFT_TERRAINS_CFG,
   BoxSlopedTerrainCfg,
+  HfUndulatingSinusoidalTerrainCfg,
+  SplitStiffnessTerrainCfg,
+  StepChangeStiffnessTerrainCfg,
 )

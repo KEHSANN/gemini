@@ -15,6 +15,7 @@ Section 3, for a quadruped end-effector set (the four feet), extended with:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING
 
 import mujoco
@@ -88,21 +89,43 @@ class ContactGoalCommand(CommandTerm):
     # Optional per-environment command duration override [N] (used during
     # diagnostic evaluation to sweep S in [0.2, 0.9] s in parallel).
     self.custom_switch_dt: torch.Tensor | None = None
+    # Active per-environment switch duration [N] (kept synchronized with
+    # GaitPlanner.env_switch_dt on every resample so variable S in [0.25, 0.55]
+    # is consistent across footholds, velocity tracking, yaw interpolation, and
+    # cycloidal swing trajectories).
+    self.current_switch_dt = torch.full((N,), float(self.planner.switch_dt), device=dev)
+    self.planner.env_switch_dt = self.current_switch_dt
+
+    # Robot total weight (N) for physics-based dynamic sinkage fallback.
+    try:
+      root_bid = int(self.robot.indexing.root_body_id)
+      self._robot_weight_n = max(float(env.sim.mj_model.body_subtreemass[root_bid]) * 9.81, 1.0)
+    except Exception:
+      self._robot_weight_n = 149.17
 
     # Persistent trail of sunken footprints on soft ground for 3D indentation vis.
     self._footprint_trail: list[tuple[np.ndarray, np.ndarray, float, int]] = []
     self._vis_frame_counter: int = 0
 
-    # Cache terrain box XY centers [G, 2] and upward unit normals [G, 3] on GPU
-    # so curriculum level promotions/demotions refresh env_normals in <10 us.
-    self._terrain_box_xy: torch.Tensor | None = None
-    self._terrain_box_normals: torch.Tensor | None = None
-    self._cache_terrain_boxes(env)
+    # Cache terrain patch geometry (planar boxes, sinusoidal heightfields,
+    # split-stiffness lanes, and step-change corridors) on GPU so per-foot
+    # surface_height_at / surface_normal_at and curriculum switches run in <15 us.
+    # Patch types: 0=planar, 1=undulating, 2=split_stiff, 3=step_hsh, 4=step_shs.
+    self._terrain_patch_xy: torch.Tensor | None = None
+    self._terrain_patch_normals: torch.Tensor | None = None
+    self._terrain_patch_types: torch.Tensor | None = None
+    self._terrain_patch_wave: torch.Tensor | None = None  # [P, 3]: (A, k, az_rad)
+    self._terrain_patch_bounds: torch.Tensor | None = None  # [P, 2]: (x1, x2)
+    self._cache_terrain_patches(env)
 
-    # Per-environment terrain plane origin [N, 3] and unit surface normal [N, 3].
+    # Per-environment terrain patch origin [N, 3], plane normal [N, 3], and
+    # Phase 2 heterogeneous patch descriptors.
     self.env_origins = env.scene.env_origins.clone().to(dev)
     self.env_normals = torch.zeros(N, 3, device=dev)
     self.env_normals[:, 2] = 1.0
+    self.env_patch_type = torch.zeros(N, dtype=torch.long, device=dev)
+    self.env_wave_params = torch.zeros(N, 3, device=dev)
+    self.env_stiff_bounds = torch.tensor([[0.60, 2.10]], device=dev).expand(N, 2).clone()
     self.refresh_env_origins(torch.arange(N, device=dev, dtype=torch.long))
 
     # Per-environment ground compliance state [N, 2]: (timeconst, dmin),
@@ -148,51 +171,153 @@ class ContactGoalCommand(CommandTerm):
 
   # ------------------------------------------------------------ terrain math
 
-  def _cache_terrain_boxes(self, env: ManagerBasedRlEnv) -> None:
-    """Cache all terrain box XY centers and unit surface normals on GPU."""
+  def _cache_terrain_patches(self, env: ManagerBasedRlEnv) -> None:
+    """Cache per-patch surface descriptors (planar boxes, sinusoidal heightfields,
+    split-stiffness lanes, and step-change stiffness corridors) on GPU."""
     mj_model = env.sim.mj_model
     terrain_body_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "terrain")
     if terrain_body_id < 0:
       return
-    geom_ids = [
-      g for g in range(mj_model.ngeom)
-      if mj_model.geom_bodyid[g] == terrain_body_id
-      and mj_model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX
-    ]
-    if not geom_ids:
+
+    t_geoms: list[tuple[int, str, np.ndarray, np.ndarray]] = []
+    for g in range(mj_model.ngeom):
+      if mj_model.geom_bodyid[g] != terrain_body_id:
+        continue
+      gtype = mj_model.geom_type[g]
+      if gtype not in (mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_HFIELD):
+        continue
+      gname = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+      gpos = np.asarray(mj_model.geom_pos[g], dtype=np.float64)
+      gquat = np.asarray(mj_model.geom_quat[g], dtype=np.float64)
+      t_geoms.append((g, gname, gpos, gquat))
+    if not t_geoms:
       return
-    g_pos = np.asarray([mj_model.geom_pos[g, :2] for g in geom_ids], dtype=np.float32)  # [G, 2]
-    g_quat = np.asarray([mj_model.geom_quat[g] for g in geom_ids], dtype=np.float32)  # [G, 4]
-    g_norm = _quat_rotate_z_np(g_quat).astype(np.float32)  # [G, 3]
-    self._terrain_box_xy = torch.tensor(g_pos, dtype=torch.float32, device=self.device)
-    self._terrain_box_normals = torch.tensor(g_norm, dtype=torch.float32, device=self.device)
+
+    undul_re = re.compile(r"undul_a([-0-9.eE]+)_k([-0-9.eE]+)_az([-0-9.eE]+)_")
+    step_re = re.compile(r"stepstiff_(hsh|shs)_x1_([-0-9.eE]+)_x2_([-0-9.eE]+)_")
+
+    terrain = getattr(env.scene, "terrain", None)
+    origins = getattr(terrain, "terrain_origins", None)
+    tg_cfg = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
+
+    patch_xy: list[list[float]] = []
+    patch_norm: list[list[float]] = []
+    patch_type: list[int] = []
+    patch_wave: list[list[float]] = []
+    patch_bounds: list[list[float]] = []
+
+    if origins is not None and tg_cfg is not None:
+      orig_np = origins.detach().cpu().numpy().reshape(-1, 3)
+      half_x = 0.5 * float(tg_cfg.size[0]) + 0.25
+      half_y = 0.5 * float(tg_cfg.size[1]) + 0.25
+      for ox, oy, _ in orig_np:
+        in_patch = [
+          item for item in t_geoms
+          if abs(item[2][0] - ox) <= half_x and abs(item[2][1] - oy) <= half_y
+        ]
+        if not in_patch:
+          # Fallback to nearest geom
+          nearest = min(
+            t_geoms, key=lambda it: (it[2][0] - ox) ** 2 + (it[2][1] - oy) ** 2
+          )
+          in_patch = [nearest]
+
+        ptype = 0
+        wave = [0.0, 0.0, 0.0]
+        bounds = [0.60, 2.10]
+        norm = [0.0, 0.0, 1.0]
+
+        for _, gname, _, gquat in in_patch:
+          m_u = undul_re.search(gname)
+          if m_u:
+            ptype = 1
+            wave = [float(m_u.group(1)), float(m_u.group(2)), float(m_u.group(3))]
+            norm = [0.0, 0.0, 1.0]
+            break
+          if "splitstiff_" in gname:
+            ptype = 2
+            norm = _quat_rotate_z_np(gquat).tolist()
+            break
+          m_s = step_re.search(gname)
+          if m_s:
+            ptype = 3 if m_s.group(1) == "hsh" else 4
+            bounds = [float(m_s.group(2)), float(m_s.group(3))]
+            norm = _quat_rotate_z_np(gquat).tolist()
+            break
+        else:
+          norm = _quat_rotate_z_np(in_patch[0][3]).tolist()
+
+        patch_xy.append([float(ox), float(oy)])
+        patch_norm.append([float(norm[0]), float(norm[1]), float(norm[2])])
+        patch_type.append(ptype)
+        patch_wave.append(wave)
+        patch_bounds.append(bounds)
+    else:
+      for _, gname, gpos, gquat in t_geoms:
+        ptype = 0
+        wave = [0.0, 0.0, 0.0]
+        bounds = [0.60, 2.10]
+        norm = _quat_rotate_z_np(gquat).tolist()
+        m_u = undul_re.search(gname)
+        if m_u:
+          ptype = 1
+          wave = [float(m_u.group(1)), float(m_u.group(2)), float(m_u.group(3))]
+          norm = [0.0, 0.0, 1.0]
+        elif "splitstiff_" in gname:
+          ptype = 2
+        else:
+          m_s = step_re.search(gname)
+          if m_s:
+            ptype = 3 if m_s.group(1) == "hsh" else 4
+            bounds = [float(m_s.group(2)), float(m_s.group(3))]
+        patch_xy.append([float(gpos[0]), float(gpos[1])])
+        patch_norm.append([float(norm[0]), float(norm[1]), float(norm[2])])
+        patch_type.append(ptype)
+        patch_wave.append(wave)
+        patch_bounds.append(bounds)
+
+    self._terrain_patch_xy = torch.tensor(patch_xy, dtype=torch.float32, device=self.device)
+    self._terrain_patch_normals = torch.tensor(patch_norm, dtype=torch.float32, device=self.device)
+    self._terrain_patch_types = torch.tensor(patch_type, dtype=torch.long, device=self.device)
+    self._terrain_patch_wave = torch.tensor(patch_wave, dtype=torch.float32, device=self.device)
+    self._terrain_patch_bounds = torch.tensor(patch_bounds, dtype=torch.float32, device=self.device)
 
   def refresh_env_origins(self, env_ids: torch.Tensor) -> None:
-    """Refresh ``env_origins`` and ``env_normals`` on GPU when terrain patches change."""
+    """Refresh ``env_origins``, ``env_normals``, and Phase 2 patch descriptors on GPU."""
     if len(env_ids) == 0:
       return
     ids_long = env_ids.to(device=self.device, dtype=torch.long)
     self.env_origins[ids_long] = self._env.scene.env_origins[ids_long]
-    if self._terrain_box_xy is not None and self._terrain_box_normals is not None:
+    if self._terrain_patch_xy is not None and self._terrain_patch_normals is not None:
       orig_xy = self.env_origins[ids_long, :2]  # [n, 2]
-      dists = torch.cdist(orig_xy, self._terrain_box_xy)  # [n, G]
+      dists = torch.cdist(orig_xy, self._terrain_patch_xy)  # [n, P]
       nearest = torch.argmin(dists, dim=1)  # [n]
-      self.env_normals[ids_long] = self._terrain_box_normals[nearest]
+      self.env_normals[ids_long] = self._terrain_patch_normals[nearest]
+      assert self._terrain_patch_types is not None
+      assert self._terrain_patch_wave is not None
+      assert self._terrain_patch_bounds is not None
+      self.env_patch_type[ids_long] = self._terrain_patch_types[nearest]
+      self.env_wave_params[ids_long] = self._terrain_patch_wave[nearest]
+      self.env_stiff_bounds[ids_long] = self._terrain_patch_bounds[nearest]
 
   def surface_height_at(
     self, xy_w: torch.Tensor, env_ids: torch.Tensor | None = None
   ) -> torch.Tensor:
-    """Exact terrain surface height ``z_surface(x, y)`` for points ``xy_w``.
-
-    ``xy_w`` can have shape ``[n, 2]`` or ``[n, ..., 2]``.
+    """Exact local terrain surface height ``z_surface(x, y)`` evaluated independently
+    at every point in ``xy_w`` (shape ``[n, 2]``, ``[n, 4, 2]``, or ``[n, 4, 2, 2]``).
+    Supports both planar slopes and Phase 2 continuous sinusoidal undulating waves.
     """
     if env_ids is None:
       orig = self.env_origins
       norm = self.env_normals
+      ptype = self.env_patch_type
+      wave = self.env_wave_params
     else:
       ids_long = env_ids.to(device=self.device, dtype=torch.long)
       orig = self.env_origins[ids_long]
       norm = self.env_normals[ids_long]
+      ptype = self.env_patch_type[ids_long]
+      wave = self.env_wave_params[ids_long]
     extra = xy_w.dim() - 2
     shape = (xy_w.shape[0],) + (1,) * extra
     ox = orig[:, 0].view(shape)
@@ -203,29 +328,135 @@ class ContactGoalCommand(CommandTerm):
     nz = torch.clamp(norm[:, 2].view(shape), min=0.5)
     dx = xy_w[..., 0] - ox
     dy = xy_w[..., 1] - oy
-    return oz - (nx * dx + ny * dy) / nz
+    z_plane = oz - (nx * dx + ny * dy) / nz
+
+    is_undul = (ptype == 1).view(shape)
+    if not torch.any(is_undul):
+      return z_plane
+    amp = wave[:, 0].view(shape)
+    k = wave[:, 1].view(shape)
+    az = wave[:, 2].view(shape)
+    u = dx * torch.cos(az) + dy * torch.sin(az)
+    z_wave = oz + amp * torch.sin(k * u)
+    return torch.where(is_undul, z_wave, z_plane)
+
+  def surface_normal_at(
+    self, xy_w: torch.Tensor, env_ids: torch.Tensor | None = None
+  ) -> torch.Tensor:
+    """Exact local unit terrain surface normal ``[n, ..., 3]`` evaluated independently
+    under every point ``xy_w [n, ..., 2]`` (e.g. under each of the 4 feet!).
+    """
+    if env_ids is None:
+      orig = self.env_origins
+      norm = self.env_normals
+      ptype = self.env_patch_type
+      wave = self.env_wave_params
+    else:
+      ids_long = env_ids.to(device=self.device, dtype=torch.long)
+      orig = self.env_origins[ids_long]
+      norm = self.env_normals[ids_long]
+      ptype = self.env_patch_type[ids_long]
+      wave = self.env_wave_params[ids_long]
+    extra = xy_w.dim() - 2
+    shape = (xy_w.shape[0],) + (1,) * extra
+    expand_shape = tuple(xy_w.shape[:-1]) + (3,)
+    n_plane = norm.view(shape + (3,)).expand(expand_shape)
+
+    is_undul = (ptype == 1).view(shape)
+    if not torch.any(is_undul):
+      return n_plane
+
+    ox = orig[:, 0].view(shape)
+    oy = orig[:, 1].view(shape)
+    dx = xy_w[..., 0] - ox
+    dy = xy_w[..., 1] - oy
+    amp = wave[:, 0].view(shape)
+    k = wave[:, 1].view(shape)
+    az = wave[:, 2].view(shape)
+    ca, sa = torch.cos(az), torch.sin(az)
+    u = dx * ca + dy * sa
+    su = amp * k * torch.cos(k * u)
+    sx = su * ca
+    sy = su * sa
+    inv_len = torch.rsqrt(sx * sx + sy * sy + 1.0)
+    n_wave = torch.stack([-sx * inv_len, -sy * inv_len, inv_len], dim=-1)
+    return torch.where(is_undul.unsqueeze(-1), n_wave, n_plane)
 
   def effective_support_normal_w(
     self, env_ids: torch.Tensor | None = None
   ) -> torch.Tensor:
-    """Return effective unit terrain normal ``[n, 3]`` under the robot."""
+    """Return effective unit terrain normal ``[n, 3]`` averaged independently over
+    all 4 feet's local surface normals so crests/valleys smoothly align the torso."""
     if env_ids is None:
-      return self.env_normals
-    ids_long = env_ids.to(device=self.device, dtype=torch.long)
-    return self.env_normals[ids_long]
+      foot_xy = self.foot_pos_w()[:, :, :2]  # [N, 4, 2]
+      n_feet = self.surface_normal_at(foot_xy)  # [N, 4, 3]
+    else:
+      ids_long = env_ids.to(device=self.device, dtype=torch.long)
+      foot_xy = self.foot_pos_w()[ids_long, :, :2]
+      n_feet = self.surface_normal_at(foot_xy, ids_long)
+    n_mean = n_feet.mean(dim=1)
+    return n_mean / torch.clamp(torch.norm(n_mean, dim=-1, keepdim=True), min=1e-6)
+
+  def compute_foot_sink_allowance(self) -> torch.Tensor:
+    """Per-foot physical sinkage forgiveness ``d_sink`` of shape ``[N, 4]`` (meters).
+
+    Modes (configured via ``cfg.sink_mode``):
+      * ``"none"``    : zero sinkage forgiveness (Phase 4 Baseline 2 ablation).
+      * ``"static"``  : legacy v13 static formula ``clip(0.55 * (tc - 0.025), 0, 0.028)``.
+      * ``"dynamic"`` : Phase 3 force-dependent formula:
+            ``d_sink_dyn,i = clip(alpha * (t_c,i - 0.025) * (F_z,i / F_nom), 0, d_max)``
+        so high-impact gaits such as ``Jump`` on 20-deg downhill soft mats
+        (where landing force reaches 120-160 N) receive realistic compliance
+        allowance up to ``d_max = 5.2 cm`` without false tracking/hold penalties.
+    """
+    mode = getattr(self.cfg, "sink_mode", "static")
+    tc_feet = self.foot_compliance[:, :, 0]  # [N, 4]
+    if mode == "none":
+      return torch.zeros_like(tc_feet)
+    if mode == "static":
+      return torch.clamp((tc_feet - 0.025) * 0.55, min=0.0, max=0.028)
+
+    # Dynamic force-dependent sinkage allowance (Phase 3)
+    alpha = float(getattr(self.cfg, "sink_alpha", 0.55))
+    f_nom = max(float(getattr(self.cfg, "sink_f_nom", 55.0)), 1.0)
+    d_max = float(getattr(self.cfg, "sink_d_max", 0.052))
+    min_ratio = float(getattr(self.cfg, "sink_min_load_ratio", 0.50))
+
+    if self._sensor is not None and getattr(self._sensor.data, "force", None) is not None:
+      force_w = self._sensor.data.force  # [N, 4, 3] in global frame (reduce="netforce")
+      foot_xy = self.foot_pos_w()[:, :, :2]  # [N, 4, 2]
+      n_feet = self.surface_normal_at(foot_xy)  # [N, 4, 3]
+      f_normal = torch.abs(torch.sum(force_w * n_feet, dim=-1))  # [N, 4]
+      in_contact = (
+        (self._sensor.data.found > 0)
+        if self._sensor.data.found is not None
+        else (f_normal > 1.0)
+      )
+      cmd_stance = self._goal_contact[:, :, 0] > 0.5
+      # Maintain a smooth floor during active/commanded stance so unloading just
+      # before liftoff does not create discontinuous reward spikes.
+      load_ratio = f_normal / f_nom
+      load_ratio = torch.where(
+        in_contact | cmd_stance,
+        torch.clamp(load_ratio, min=min_ratio),
+        torch.zeros_like(load_ratio),
+      )
+    else:
+      # Sensor-free fallback (unit tests): distribute robot weight over commanded stance feet.
+      cmd_stance = (self._goal_contact[:, :, 0] > 0.5).float()
+      n_stance = torch.clamp(cmd_stance.sum(dim=1, keepdim=True), min=1.0)
+      load_ratio = (self._robot_weight_n / (n_stance * f_nom)) * cmd_stance
+
+    return torch.clamp(alpha * torch.clamp(tc_feet - 0.025, min=0.0) * load_ratio, min=0.0, max=d_max)
 
   def stance_adjusted_foot_dist(self, foot_w: torch.Tensor) -> torch.Tensor:
     """3D distance ``[N, 4]`` from ``foot_w [N, 4, 3]`` to current goal ``p1``,
-    forgiving natural downward compression (up to ``soft_sink <= 2.8 cm``) when
-    a foot is on soft compliant ground so the policy is never penalized for
-    pressing its stance foot firmly into a soft slope, while keeping ``goal_pos_w``
-    and the Actor's observations 100% unchanged!
+    forgiving natural downward compression ``d_sink`` when a foot is on soft
+    compliant ground, while keeping ``goal_pos_w`` and Actor observations unchanged.
     """
     goal = self._goal_pos_w[:, :, 0, :]  # [N, 4, 3]
     diff = goal - foot_w  # [N, 4, 3]
-    soft_sink = torch.clamp(
-      (self.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028
-    ).unsqueeze(-1)  # [N, 1]
+    soft_sink = self.compute_foot_sink_allowance()  # [N, 4]
     dz = torch.where(
       diff[..., 2] > 0.0,
       torch.clamp(diff[..., 2] - soft_sink, min=0.0),
@@ -302,6 +533,30 @@ class ContactGoalCommand(CommandTerm):
       return
     if self.custom_switch_dt is not None:
       self.time_left[env_ids] = self.custom_switch_dt[env_ids]
+      self.current_switch_dt[env_ids] = torch.clamp(self.custom_switch_dt[env_ids], min=1e-4)
+    elif (
+      self.cfg.duration_curriculum_init_range is not None
+      and self.cfg.duration_curriculum_target_range is not None
+    ):
+      lo0, hi0 = self.cfg.duration_curriculum_init_range
+      lo1, hi1 = self.cfg.duration_curriculum_target_range
+      terrain = getattr(self._env.scene, "terrain", None)
+      if (
+        terrain is not None
+        and hasattr(terrain, "terrain_levels")
+        and getattr(terrain, "max_terrain_level", None)
+      ):
+        denom = float(max(terrain.max_terrain_level - 1, 1))
+        lvl_frac = torch.clamp(terrain.terrain_levels[env_ids].float() / denom, 0.0, 1.0)
+      else:
+        lvl_frac = torch.ones(len(env_ids), device=self.device)
+      lo_e = lo0 + lvl_frac * (lo1 - lo0)
+      hi_e = hi0 + lvl_frac * (hi1 - hi0)
+      s_new = lo_e + torch.rand(len(env_ids), device=self.device) * (hi_e - lo_e)
+      self.time_left[env_ids] = s_new
+      self.current_switch_dt[env_ids] = torch.clamp(s_new, min=1e-4)
+    else:
+      self.current_switch_dt[env_ids] = torch.clamp(self.time_left[env_ids], min=1e-4)
 
     first = self.command_counter[env_ids] == 0  # (re)initialisation
     init_ids = env_ids[first]
@@ -366,11 +621,12 @@ class ContactGoalCommand(CommandTerm):
     stance_cnt = torch.clamp(stance_mask.sum(dim=1), min=1.0)
     stance_foot_err = (foot_err_xy * stance_mask).sum(dim=1) / stance_cnt
 
+    dwell_time_left_max = (1.0 - self.cfg.goal_dwell_frac) * self.current_switch_dt
     reached = (
       (dist_base < self.cfg.goal_proximity_threshold)
       & (stance_foot_err < self.cfg.goal_proximity_threshold)
       & (~self._discovered_this_switch)
-      & (self.time_left < self._dwell_time_left_max)
+      & (self.time_left < dwell_time_left_max)
     )
     self.just_discovered.copy_(reached)
     self._discovered_this_switch |= reached
@@ -563,6 +819,15 @@ class ContactGoalCommandCfg(CommandTermCfg):
   hip_x: tuple[float, ...] = GO2_HIP_X
 
   resampling_time_range: tuple[float, float] = (0.34, 0.36)
+  duration_curriculum_init_range: tuple[float, float] | None = None
+  duration_curriculum_target_range: tuple[float, float] | None = None
+
+  # Phase 3: Dynamic force-dependent sinkage forgiveness parameters
+  sink_mode: str = "static"  # "static" (v13) | "dynamic" (Phase 3) | "none" (ablation)
+  sink_alpha: float = 0.55
+  sink_f_nom: float = 55.0
+  sink_d_max: float = 0.052
+  sink_min_load_ratio: float = 0.50
 
   stride_length_range: tuple[float, float] = (0.0, 0.3)
   stance_width_range: tuple[float, float] = (0.1, 0.3)

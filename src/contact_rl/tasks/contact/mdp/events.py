@@ -77,7 +77,7 @@ def reset_root_state_on_terrain(
     term = env.command_manager.get_term(command_name)
     if isinstance(term, ContactGoalCommand):
       term.refresh_env_origins(env_ids)
-      normals = term.env_normals[env_ids]
+      normals = term.surface_normal_at(positions[:, :2], env_ids)
       nz = torch.clamp(normals[:, 2], min=0.75)
       h0 = root_states[:, 2] + pose_samples[:, 2]
       z_surf = term.surface_height_at(positions[:, :2], env_ids)
@@ -255,6 +255,100 @@ def randomize_ground_compliance(
       if hasattr(term, "foot_compliance"):
         fc = torch.stack([tc, dratio, dmin, width], dim=-1).unsqueeze(1).expand(-1, 4, -1)
         term.foot_compliance[env_ids] = fc
+
+
+@requires_model_fields("geom_solref", "geom_solimp")
+def update_spatial_foot_compliance(
+  env: ManagerBasedRlEnv,
+  env_ids: torch.Tensor | None,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  hard_tc: float = 0.020,
+  hard_dr: float = 1.00,
+  hard_dmin: float = 0.90,
+  hard_width: float = 0.023,
+  soft_tc: float = 0.072,
+  soft_dr: float = 0.85,
+  soft_dmin: float = 0.22,
+  soft_width: float = 0.048,
+  command_name: str = "contact",
+) -> None:
+  """Phase 2 ``mode="step"`` event: dynamically updates each foot's MuJoCo
+  contact impedance (``geom_solref`` & ``geom_solimp``) in-place on GPU based on
+  each individual foot's live world ``(x_i, y_i)`` position on spatially
+  heterogeneous patches:
+
+    * ``patch_type == 2`` (``Split-Stiffness``):
+        ``y_local >= 0`` (left lane) -> Hard; ``y_local < 0`` (right lane) -> Soft.
+    * ``patch_type == 3`` (``Step-Change Hard->Soft->Hard``):
+        ``x1 <= x_local < x2`` -> Soft; outside -> Hard.
+    * ``patch_type == 4`` (``Step-Change Soft->Hard->Soft``):
+        ``x1 <= x_local < x2`` -> Hard; outside -> Soft.
+
+  Environments on uniform patches (``patch_type in (0, 1)``) are untouched.
+  CUDA-graph safe: modifies pre-expanded GPU buffers strictly in-place.
+  """
+  del env_ids
+  if not hasattr(env, "command_manager") or command_name not in getattr(
+    env.command_manager, "active_terms", ()
+  ):
+    return
+  term = env.command_manager.get_term(command_name)
+  if not isinstance(term, ContactGoalCommand):
+    return
+
+  ptype = term.env_patch_type  # [N]
+  spatial_mask = ptype >= 2
+  if not torch.any(spatial_mask):
+    return
+
+  dev = env.device
+  s_ids_long = torch.nonzero(spatial_mask, as_tuple=False).squeeze(-1)  # [M]
+  s_ids_int = s_ids_long.to(dtype=torch.int)
+
+  asset: Entity = env.scene[asset_cfg.name]
+  geom_ids = asset_cfg.geom_ids
+  if isinstance(geom_ids, slice):
+    geom_indices = asset.indexing.geom_ids
+  else:
+    geom_indices = asset.indexing.geom_ids[
+      torch.tensor(geom_ids, device=dev, dtype=torch.long)
+    ]
+
+  foot_xy = term.foot_pos_w()[s_ids_long, :, :2]  # [M, 4, 2]
+  orig_xy = term.env_origins[s_ids_long, :2].unsqueeze(1)  # [M, 1, 2]
+  rel_x = foot_xy[..., 0] - orig_xy[..., 0]  # [M, 4]
+  rel_y = foot_xy[..., 1] - orig_xy[..., 1]  # [M, 4]
+
+  pt_m = ptype[s_ids_long].unsqueeze(-1)  # [M, 1]
+  x1 = term.env_stiff_bounds[s_ids_long, 0:1]  # [M, 1]
+  x2 = term.env_stiff_bounds[s_ids_long, 1:2]  # [M, 1]
+  in_mid = (rel_x >= x1) & (rel_x < x2)
+
+  # Determine per-foot softness mask [M, 4]
+  is_soft = torch.zeros_like(rel_x, dtype=torch.bool)
+  is_soft = torch.where(pt_m == 2, rel_y < 0.0, is_soft)
+  is_soft = torch.where(pt_m == 3, in_mid, is_soft)
+  is_soft = torch.where(pt_m == 4, ~in_mid, is_soft)
+
+  tc = torch.where(is_soft, soft_tc, hard_tc)
+  dr = torch.where(is_soft, soft_dr, hard_dr)
+  dmin = torch.where(is_soft, soft_dmin, hard_dmin)
+  width = torch.where(is_soft, soft_width, hard_width)
+
+  env_grid, geom_grid = torch.meshgrid(s_ids_int, geom_indices, indexing="ij")
+  env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc
+  env.sim.model.geom_solref[env_grid, geom_grid, 1] = dr
+  env.sim.model.geom_solimp[env_grid, geom_grid, 0] = dmin
+  env.sim.model.geom_solimp[env_grid, geom_grid, 1] = 0.95
+  env.sim.model.geom_solimp[env_grid, geom_grid, 2] = width
+
+  term.foot_compliance[s_ids_long, :, 0] = tc
+  term.foot_compliance[s_ids_long, :, 1] = dr
+  term.foot_compliance[s_ids_long, :, 2] = dmin
+  term.foot_compliance[s_ids_long, :, 3] = width
+  term.ground_compliance[s_ids_long, 0] = tc.mean(dim=1)
+  term.ground_compliance[s_ids_long, 1] = dmin.mean(dim=1)
+  term.ground_dampratio[s_ids_long] = dr.mean(dim=1)
 
 
 def check_foot_ordering(

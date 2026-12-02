@@ -261,6 +261,103 @@ def unitree_go2_ablation_paper_rewards_env_cfg(
   cfg.rewards.pop("premature_contact", None)
   cfg.rewards.pop("foot_clearance", None)
 
+  contact_cmd = cfg.commands[COMMAND_NAME]
+  assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
+  contact_cmd.sink_mode = "none"
+
+  if "base_height_below" in cfg.rewards:
+    cfg.rewards["base_height_below"].params["allow_soft_sink"] = False
+  if "knee_height" in cfg.rewards:
+    cfg.rewards["knee_height"].params["allow_soft_sink"] = False
+
+  return cfg
+
+
+def unitree_go2_slope_soft_journal_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Phases 1 + 3 Journal configuration on 8-regime SlopeSoft:
+    * Phase 1 privileged ``estimator_target`` group for online estimator training
+    * Phase 3 force-dependent dynamic ``d_sink_dyn,i`` (d_max = 5.2 cm for Jump downhill)
+    * Phase 3 curriculum-expanded command duration S: [0.34, 0.36] -> [0.25, 0.55] s
+      to eliminate the 0.6s-0.9s Fig. 6 tracking error jump on 20-deg Soft slopes.
+  """
+  cfg = unitree_go2_slope_soft_env_cfg(play=play)
+  contact_cmd = cfg.commands[COMMAND_NAME]
+  assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
+  contact_cmd.sink_mode = "dynamic"
+  contact_cmd.sink_alpha = 0.55
+  contact_cmd.sink_f_nom = 55.0
+  contact_cmd.sink_d_max = 0.052
+  contact_cmd.sink_min_load_ratio = 0.50
+  if not play:
+    contact_cmd.resampling_time_range = (0.25, 0.55)
+    contact_cmd.duration_curriculum_init_range = (0.34, 0.36)
+    contact_cmd.duration_curriculum_target_range = (0.25, 0.55)
+  else:
+    contact_cmd.resampling_time_range = (0.34, 0.36)
+    contact_cmd.duration_curriculum_init_range = None
+    contact_cmd.duration_curriculum_target_range = None
+  return cfg
+
+
+def unitree_go2_hetero_journal_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Full Phases 1 + 2 + 3 Journal configuration:
+    * Phase 1 Online Terrain & Compliance Estimator target
+    * Phase 2 Mixed Planar (0-20°) + Undulating Sinusoidal (20°) + Split-Stiffness
+      (Left Hard / Right Soft) + Step-Change Stiffness (H->S->H & S->H->S) terrains
+      with independent per-foot height/normal queries and 50 Hz per-foot live
+      spatial compliance updates
+    * Phase 3 Dynamic force-dependent ``d_sink_dyn,i`` + expanded duration curriculum
+  """
+  cfg = unitree_go2_slope_soft_journal_env_cfg(play=play)
+  cfg.scene.terrain = TerrainEntityCfg(
+    terrain_type="generator",
+    terrain_generator=replace(mdp.HETEROGENEOUS_SLOPE_SOFT_TERRAINS_CFG),
+    max_init_terrain_level=None if play else 1,
+  )
+  cfg.events["spatial_foot_compliance"] = EventTermCfg(
+    mode="step",
+    func=mdp.update_spatial_foot_compliance,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", geom_names=_FOOT_GEOMS),
+      "command_name": COMMAND_NAME,
+    },
+  )
+  # Extra contact buffer headroom for sinusoidal heightfields + compliant sinking
+  cfg.sim.nconmax = 64
+  cfg.sim.njmax = 240
+  return cfg
+
+
+def unitree_go2_ablation_no_sink_forgive_env_cfg(
+  play: bool = False,
+) -> ManagerBasedRlEnvCfg:
+  """Phase 4 — Baseline 2: ``Ours w/o Sink Forgiveness``.
+
+  Identical to ``unitree_go2_slope_soft_journal_env_cfg`` EXCEPT:
+    * Disables ``d_sink`` everywhere (``sink_mode="none"``, ``allow_soft_sink=False``)
+    * Removes ``calf2_collision`` exemption (restores full ``_ILLEGAL_GEOMS``)
+  Designed to expose Foot-Pulling Instability (force oscillation & stance chatter)
+  and hold spatial error degradation on 20-deg soft spongy ground.
+  """
+  cfg = unitree_go2_slope_soft_journal_env_cfg(play=play)
+  contact_cmd = cfg.commands[COMMAND_NAME]
+  assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
+  contact_cmd.sink_mode = "none"
+
+  new_sensors = []
+  for s_cfg in cfg.scene.sensors or ():
+    if s_cfg.name == ILLEGAL_CONTACT_SENSOR_NAME:
+      s_cfg = replace(
+        s_cfg,
+        primary=ContactMatch(mode="geom", pattern=_ILLEGAL_GEOMS, entity="robot"),
+      )
+    new_sensors.append(s_cfg)
+  cfg.scene.sensors = tuple(new_sensors)
+
   if "base_height_below" in cfg.rewards:
     cfg.rewards["base_height_below"].params["allow_soft_sink"] = False
   if "knee_height" in cfg.rewards:
