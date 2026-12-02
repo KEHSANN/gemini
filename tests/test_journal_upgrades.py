@@ -181,10 +181,82 @@ def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
   actor.load_state_dict(adapted, strict=True)
 
 
+def test_python310_fstring_compatibility_repo_wide() -> None:
+  """pyproject supports Python >=3.10: no backslash / comment inside f-string {...} (PEP 701 is 3.12+)."""
+  import io
+  import re
+  import tokenize
+
+  files = sorted((_ROOT / "src").rglob("*.py")) + sorted((_ROOT / "tests").rglob("*.py"))
+  root_script = _ROOT / "diagnose_and_render_all.py"
+  if root_script.exists():
+    files.append(root_script)
+
+  offenders: list[str] = []
+  fstr_prefix = re.compile(r"^[rRbBuU]*[fF][rRbBuU]*['\"]")
+  for path in files:
+    src = path.read_text(encoding="utf-8")
+    toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    names = tokenize.tok_name
+    if any(names[t.type] == "FSTRING_START" for t in toks) or "FSTRING_START" in names.values():
+      # Python 3.12+ tokenizer: expressions inside f-strings are real tokens.
+      depth = 0
+      for t in toks:
+        n = names[t.type]
+        if n == "FSTRING_START":
+          depth += 1
+        elif n == "FSTRING_END":
+          depth -= 1
+        elif depth > 0 and n != "FSTRING_MIDDLE" and ("\\" in t.string or t.type == tokenize.COMMENT):
+          offenders.append(f"{path.relative_to(_ROOT)}:{t.start[0]}: {t.line.strip()}")
+    else:
+      # Python <3.12: the file already tokenized/compiled, which implies compatibility.
+      for t in toks:
+        if t.type == tokenize.STRING and fstr_prefix.match(t.string):
+          compile(t.string, str(path), "eval")
+  assert not offenders, "Python 3.10/3.11-incompatible f-strings:\n" + "\n".join(offenders)
+
+
+def test_sim2sim_fifo_delay_and_tile_bed_geometry() -> None:
+  """Phase 5: total round-trip latency is exact (not doubled) and tile bed covers >= 5.5 m."""
+  from contact_rl.scripts.eval_sim2sim_cpu import (
+    SPRING_TILE_NX,
+    SPRING_TILE_NY,
+    SPRING_TILE_SIZE,
+    SPRING_TILE_U_START,
+    compute_delay_substeps,
+  )
+
+  assert compute_delay_substeps(0.0, 0.005) == (0, 0)
+  for delay_ms, sim_dt in [(10.0, 0.005), (10.0, 0.002), (20.0, 0.005), (20.0, 0.002)]:
+    obs_sub, act_sub = compute_delay_substeps(delay_ms, sim_dt)
+    total_ms = (obs_sub + act_sub) * sim_dt * 1000.0
+    assert abs(total_ms - delay_ms) < 1e-9, f"{delay_ms} ms @ dt={sim_dt}: got {total_ms} ms"
+    assert abs(obs_sub - act_sub) <= 1
+
+  u_end = SPRING_TILE_U_START + (SPRING_TILE_NX - 1) * SPRING_TILE_SIZE + 0.5 * SPRING_TILE_SIZE
+  assert u_end >= 5.5, f"tile bed forward coverage too short: {u_end:.2f} m"
+  half_width = 0.5 * SPRING_TILE_NY * SPRING_TILE_SIZE
+  assert half_width >= 1.2, f"tile bed lateral half-width too small: {half_width:.2f} m"
+
+
+def test_journal_shell_scripts_pin_seed_runs() -> None:
+  """Phase 4: every per-seed evaluation must load that seed's own run (no cross-seed 'best')."""
+  for name in ("step1_estimator_and_ablations.sh", "step2_dynsink_and_hetero.sh"):
+    txt = (_ROOT / "scripts" / "journal" / name).read_text(encoding="utf-8")
+    assert "resolve_seed_run()" in txt, f"{name}: missing resolve_seed_run helper"
+    assert "--checkpoint best" not in txt, f"{name}: unpinned '--checkpoint best' found"
+    assert "--run-root" not in txt, f"{name}: evaluation still resolves via a shared --run-root"
+    assert txt.count(':best"') >= 3, f"{name}: expected per-seed '<run>:best' checkpoints"
+
+
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
   test_dynamic_sinkage_formula_bounds_and_scaling()
   test_estimator_convergence_time_ms()
   test_multi_seed_ablation_aggregator()
   test_legacy_actor_state_dict_adaptation_if_torch_installed()
+  test_python310_fstring_compatibility_repo_wide()
+  test_sim2sim_fifo_delay_and_tile_bed_geometry()
+  test_journal_shell_scripts_pin_seed_runs()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")

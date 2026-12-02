@@ -42,5 +42,5 @@ This document captures the complete mathematical, physical, and software enginee
 
 Standalone standard C-MuJoCo (`mujoco.MjModel` / `mujoco.MjData`) evaluation with zero fine-tuning:
 1. Cross-solver matrix: `Newton`, `CG`, `PGS`; `elliptic` vs `pyramidal`; `impratio` `{1.0, 2.5, 5.0}`; perturbed `solimp`; `10–20 ms` observation/action FIFO delay; 2× IMU noise; `dt = 2 ms` substeps.
-2. Mechanical **Compliant Spring-Damper Tiles**: 160 rigid-top `MjsBody` tiles ($0.22 \times 0.22\text{ m}$, $m = 0.35\text{ kg}$) on 1-DOF normal prismatic joints ($k = 2200\text{ N/m}$, $c = 85\text{ N}\cdot\text{s/m}$) with strictly rigid `solref=(0.018, 1.0)`.
+2. Mechanical **Compliant Spring-Damper Tiles**: 360 rigid-top (30 x 12 grid, 5.8 m forward coverage) `MjsBody` tiles ($0.22 \times 0.22\text{ m}$, $m = 0.35\text{ kg}$) on 1-DOF normal prismatic joints ($k = 2200\text{ N/m}$, $c = 85\text{ N}\cdot\text{s/m}$) with strictly rigid `solref=(0.018, 1.0)`.
 3. Perturbations & live gait switching: `30–60 N` external pushes, `+2..+5 kg` trunk payloads, and continuous 15 s `trot → pace → bound → jump → crawl` switching on `20° Soft`.

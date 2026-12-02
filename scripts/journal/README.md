@@ -28,11 +28,11 @@ BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step2_dynsink_and_hetero.s
 * Trains full `Mjlab-Contact-Hetero-Journal-Unitree-Go2` (Phases 1+2+3), `Baseline 2 (NoSinkForgive)`, and `Baseline 3 (NoEstimator)` across seeds `42, 43, 44`.
 * Generates updated Figure 6 curves (`S in [0.20, 0.90] s`), Jump `20° Down Soft` table, and Phase 2 Heterogeneous Terrain tables & videos (`contact-eval-hetero`).
 
-### Priority Step 3 — Phase 5 (Zero-Shot C-MuJoCo Cross-Solver & 160-Tile Mechanical Spring-Damper Validation)
+### Priority Step 3 — Phase 5 (Zero-Shot C-MuJoCo Cross-Solver & 360-Tile Mechanical Spring-Damper Validation)
 ```bash
 CKPT=/path/to/best.pt bash scripts/journal/step3_sim2sim_validation.sh
 ```
 * Runs `contact-sim2sim` (zero fine-tuning on standard C-MuJoCo CPU):
   - Suite 5.1: `Newton`, `CG`, `PGS`, altered `solimp`/`impratio`, `10–20 ms` FIFO delay, 2× IMU noise, `500 Hz`.
-  - Suite 5.2: 160-body physical `Compliant Spring-Damper Tiles` (`k=2200 N/m`, `c=85 N*s/m`, rigid `solref`).
+  - Suite 5.2: 360-body physical `Compliant Spring-Damper Tiles` (`k=2200 N/m`, `c=85 N*s/m`, rigid `solref`).
   - Suite 5.3: `30–60 N` external pushes, `+2..+5 kg` trunk payloads, and 15 s live 5-gait switching on `20° Soft`.

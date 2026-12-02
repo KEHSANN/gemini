@@ -10,11 +10,14 @@ multi-body compliant surfaces:
       1. ``newton_nominal``       : Newton solver, dt=5 ms, pyramidal cone, 0 ms delay
       2. ``cg_elliptic``          : CG solver, elliptic cone, impratio=2.5
       3. ``pgs_solimp_perturbed`` : PGS solver, altered solimp=(0.10, 0.99, 0.06), impratio=5.0
-      4. ``pgs_delay10ms_noisy``  : PGS solver, 10 ms FIFO obs/action delay + 2x IMU noise
-      5. ``pgs_delay20ms_500hz``  : PGS solver, dt=2 ms (500 Hz), 20 ms FIFO delay + 2x IMU noise
+      4. ``pgs_delay10ms_noisy``  : PGS solver, 10 ms total round-trip FIFO delay + 2x IMU noise
+      5. ``pgs_delay20ms_500hz``  : PGS solver, dt=2 ms (500 Hz), 20 ms total FIFO delay + 2x IMU noise
+      (``delay_ms`` is the TOTAL sensor->actuator latency, split evenly between the
+      sensor FIFO and the actuator FIFO at ``sim_dt`` substep resolution.)
   * **Suite 5.2 — True Mechanical Compliant Spring-Damper Tiles (Flat 0° & Slope 20°, 5 gaits):**
-      Replaces MuJoCo ``solref`` contact softness with 160 independent rigid-top physical
-      tiles (16 x 10 grid of 0.22 m x 0.22 m rigid ``MjsBody`` tiles, mass 0.35 kg),
+      Replaces MuJoCo ``solref`` contact softness with 360 independent rigid-top physical
+      tiles (30 x 12 grid of 0.22 m x 0.22 m rigid ``MjsBody`` tiles, mass 0.35 kg,
+      covering u in [-0.77, +5.83] m along the slope and y in [-1.32, +1.32] m),
       each attached via a 1-DOF prismatic ``mjJNT_SLIDE`` joint along the surface normal
       with Hookean spring ``k = 2200 N/m`` and viscous dashpot ``c = 85 N*s/m`` and
       strictly rigid contact ``solref = (0.018, 1.0)``!
@@ -456,9 +459,29 @@ SPRING_TILE_SPECS: tuple[Sim2SimSpec, ...] = (
 )
 
 
+# Spring-damper tile bed geometry (30 x 12 = 360 tiles).
+# Forward coverage: u in [-0.77, +5.83] m -> fits 8 s episodes of the fastest gait.
+SPRING_TILE_NX = 30
+SPRING_TILE_NY = 12
+SPRING_TILE_SIZE = 0.22
+SPRING_TILE_U_START = -0.66
+
+
+def compute_delay_substeps(delay_ms: float, sim_dt: float) -> tuple[int, int]:
+  """Split round-trip ``delay_ms`` evenly into ``(obs_sub_delay, act_sub_delay)``
+  at ``sim_dt`` physics resolution so ``(obs_sub_delay + act_sub_delay) * sim_dt``
+  equals ``delay_ms / 1000`` without double-counting."""
+  if delay_ms <= 0.0:
+    return 0, 0
+  total_sub = max(int(round((delay_ms / 1000.0) / sim_dt)), 1)
+  obs_sub = total_sub // 2
+  act_sub = total_sub - obs_sub
+  return obs_sub, act_sub
+
+
 def build_cpu_mujoco_model(spec_cfg: Sim2SimSpec):
   """Compile a standalone C-MuJoCo ``MjModel`` for Go2 on a sloped ramp or
-  160-body mechanical Compliant Spring-Damper Tile bed (zero ``mujoco_warp``)."""
+  360-body mechanical Compliant Spring-Damper Tile bed (zero ``mujoco_warp``)."""
   import mujoco
 
   from contact_rl.robots.go2 import (
@@ -516,7 +539,7 @@ def build_cpu_mujoco_model(spec_cfg: Sim2SimSpec):
   # Add directional light
   mjspec.worldbody.add_light(pos=(0.0, 0.0, 6.0), dir=(0.0, 0.0, -1.0), type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
 
-  # Build sloped plane geometry (either static slab OR 160 physical spring-damper tiles!)
+  # Build sloped plane geometry (either static slab OR 360 physical spring-damper tiles!)
   slope_rad = math.radians(spec_cfg.slope_deg)
   nx, ny, nz = -math.sin(slope_rad), 0.0, math.cos(slope_rad)
   quat = _quat_from_normal(nx, ny, nz)
@@ -543,18 +566,18 @@ def build_cpu_mujoco_model(spec_cfg: Sim2SimSpec):
     frame.add_geom(
       name="subfloor_rigid",
       type=mujoco.mjtGeom.mjGEOM_BOX,
-      size=(12.0, 12.0, 0.10),
+      size=(15.0, 15.0, 0.10),
       pos=(0.0, 0.0, -0.18),
       contype=1,
       conaffinity=1,
       rgba=(0.30, 0.18, 0.09, 1.0),
     )
-    # 16 x 10 grid of independent spring-damper rigid-top tiles (0.22 m x 0.22 m)
-    # covering u in [-0.70, +2.82] m along slope and y in [-1.10, +1.10] m laterally
-    tile_sz = 0.22
+    # 30 x 12 grid of independent spring-damper rigid-top tiles (0.22 m x 0.22 m)
+    # covering u in [-0.77, +5.83] m along slope and y in [-1.32, +1.32] m laterally
+    tile_sz = SPRING_TILE_SIZE
     tile_hz = 0.02
-    nx_tiles, ny_tiles = 16, 10
-    u_start = -0.66
+    nx_tiles, ny_tiles = SPRING_TILE_NX, SPRING_TILE_NY
+    u_start = SPRING_TILE_U_START
     y_start = -0.5 * (ny_tiles - 1) * tile_sz
     for ix in range(nx_tiles):
       for iy in range(ny_tiles):
@@ -638,7 +661,7 @@ def run_cpu_episode(
   model = build_cpu_mujoco_model(spec_cfg)
   data = mujoco.MjData(model)
 
-  # Resolve exact indices by name (safe with 160 extra spring-tile slide DOFs!)
+  # Resolve exact indices by name (safe with 360 extra spring-tile slide DOFs!)
   root_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
   root_jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "floating_base_joint")
   root_qadr = int(model.jnt_qposadr[root_jid])
@@ -685,11 +708,16 @@ def run_cpu_episode(
   n_steps = int(round(episode_s / CONTROL_DT))
   robot_weight_n = float(model.body_subtreemass[root_bid]) * 9.81
 
-  # FIFO delay queues (delay_ms split evenly across obs + action, or integer control steps)
-  delay_ctrl_steps = int(round(spec_cfg.delay_ms / (1000.0 * CONTROL_DT)))
-  substep_delay = int(round((spec_cfg.delay_ms / 1000.0) / spec_cfg.sim_dt))
-  act_sub_queue: deque[np.ndarray] = deque([DEFAULT_Q.copy()] * (substep_delay + 1), maxlen=substep_delay + 1)
-  obs_queue: deque[np.ndarray] = deque(maxlen=max(delay_ctrl_steps + 1, 1))
+  # Substep-accurate FIFO delay: TOTAL round-trip ``delay_ms`` is split evenly
+  # between the sensor FIFO and the actuator FIFO (no double counting).
+  obs_sub_delay, act_sub_delay = compute_delay_substeps(spec_cfg.delay_ms, spec_cfg.sim_dt)
+  init_sens = (data.qpos.copy(), data.qvel.copy(), data.site_xpos.copy())
+  obs_sub_queue: deque[tuple[np.ndarray, np.ndarray, np.ndarray]] = deque(
+    [init_sens] * (obs_sub_delay + 1), maxlen=obs_sub_delay + 1
+  )
+  act_sub_queue: deque[np.ndarray] = deque(
+    [DEFAULT_Q.copy()] * (act_sub_delay + 1), maxlen=act_sub_delay + 1
+  )
 
   last_action = np.zeros(12, dtype=np.float64)
   start_xy = data.qpos[root_qadr : root_qadr + 2].copy()
@@ -714,14 +742,14 @@ def run_cpu_episode(
     dtype=np.int32,
   )
 
-  def _build_obs() -> np.ndarray:
-    base_pos = data.qpos[root_qadr : root_qadr + 3]
-    base_quat = data.qpos[root_qadr + 3 : root_qadr + 7]
+  def _build_obs(sens_qpos: np.ndarray, sens_qvel: np.ndarray, sens_site_xpos: np.ndarray) -> np.ndarray:
+    base_pos = sens_qpos[root_qadr : root_qadr + 3]
+    base_quat = sens_qpos[root_qadr + 3 : root_qadr + 7]
     yaw = _yaw_from_quat(base_quat)
     c, s = math.cos(yaw), math.sin(yaw)
 
-    j_pos_rel = data.qpos[jnt_qadr] - DEFAULT_Q
-    j_vel_rel = data.qvel[jnt_vadr]
+    j_pos_rel = sens_qpos[jnt_qadr] - DEFAULT_Q
+    j_vel_rel = sens_qvel[jnt_vadr]
 
     # Goals [4, 2, 3] in world frame
     goal_w = np.zeros((4, 2, 3), dtype=np.float64)
@@ -738,14 +766,14 @@ def run_cpu_episode(
     goal_con = np.stack([planner.cur_contact, planner.next_contact], axis=-1)
     contact_goal = np.concatenate([goal_b.reshape(24), goal_con.reshape(8), [max(planner.time_left, 0.0)]])
 
-    foot_w = data.site_xpos[foot_sids]  # [4, 3]
+    foot_w = sens_site_xpos[foot_sids]  # [4, 3]
     f_rel = goal_w[:, 0, :] - foot_w
     feet_to_goal = np.stack(
       [c * f_rel[:, 0] + s * f_rel[:, 1], -s * f_rel[:, 0] + c * f_rel[:, 1], f_rel[:, 2]],
       axis=-1,
     ).reshape(12)
 
-    ang_vel_b = data.qvel[root_vadr + 3 : root_vadr + 6].copy()
+    ang_vel_b = sens_qvel[root_vadr + 3 : root_vadr + 6].copy()
     proj_grav = _quat_rotate_inv(base_quat, np.array([0.0, 0.0, -1.0], dtype=np.float64))
     if spec_cfg.imu_gyro_noise > 0.0:
       ang_vel_b += rng.normal(0.0, spec_cfg.imu_gyro_noise, size=3)
@@ -775,9 +803,8 @@ def run_cpu_episode(
             _yaw_from_quat(data.qpos[root_qadr + 3 : root_qadr + 7]),
           )
 
-    obs_now = _build_obs()
-    obs_queue.append(obs_now)
-    obs_in = obs_queue[0] if len(obs_queue) > delay_ctrl_steps else obs_now
+    sens_qpos, sens_qvel, sens_site_xpos = obs_sub_queue[0]
+    obs_in = _build_obs(sens_qpos, sens_qvel, sens_site_xpos)
 
     raw_action = policy.act(obs_in)
     last_action = raw_action.copy()
@@ -797,6 +824,7 @@ def run_cpu_episode(
       act_sub_queue.append(q_target)
       data.ctrl[:] = act_sub_queue[0]
       mujoco.mj_step(model, data)
+      obs_sub_queue.append((data.qpos.copy(), data.qvel.copy(), data.site_xpos.copy()))
 
     # Check termination (base tilt > 80 deg relative to world gravity)
     proj_g = _quat_rotate_inv(data.qpos[root_qadr + 3 : root_qadr + 7], np.array([0.0, 0.0, -1.0]))
@@ -973,7 +1001,7 @@ def run_sim2sim(args: argparse.Namespace) -> Path:
       )
   _write_csv(out_dir / "sim2sim_cross_solver.csv", cross_rows)
 
-  # Suite 5.2: True Mechanical Compliant Spring-Damper Tiles (160 physical bodies!)
+  # Suite 5.2: True Mechanical Compliant Spring-Damper Tiles (360 physical bodies!)
   tile_rows: list[dict[str, Any]] = []
   for spec in SPRING_TILE_SPECS:
     for g in gaits:

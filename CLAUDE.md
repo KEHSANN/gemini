@@ -186,5 +186,5 @@ On branch `v14-journal-suite` (see `HANDOFF_FOR_AI.md` and
   and `CoT`, peak torque, landing impact force, lateral drift, and foot-pulling
   instability metrics (`mean ± std` LaTeX tables).
 * `src/contact_rl/scripts/eval_sim2sim_cpu.py`: Phase 5 standalone C-MuJoCo CPU
-  cross-solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay, 160-tile mechanical
+  cross-solver (`Newton`/`CG`/`PGS`), `10–20 ms` delay, 360-tile mechanical
   spring-damper bed, `30–60 N` pushes, `+2..5 kg` payload, and live 5-gait switching.
