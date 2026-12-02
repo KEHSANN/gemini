@@ -41,9 +41,14 @@ register_mjlab_task(
 
 register_mjlab_task(
   task_id="Mjlab-Contact-SlopeSoft-Unitree-Go2",
-  env_cfg=unitree_go2_slope_soft_env_cfg(),
-  play_env_cfg=unitree_go2_slope_soft_env_cfg(play=True),
-  rl_cfg=unitree_go2_ppo_runner_cfg(),
+  env_cfg=unitree_go2_ablation_no_sink_forgive_env_cfg(),
+  play_env_cfg=unitree_go2_ablation_no_sink_forgive_env_cfg(play=True),
+  rl_cfg=unitree_go2_ppo_runner_cfg(
+    use_estimator=True,
+    inject_estimate_into_actor=True,
+    estimator_loss_coef=0.75,
+    experiment_name="go2_ablation_no_sink_forgive",
+  ),
   runner_cls=ContactOnPolicyRunner,
 )
 
