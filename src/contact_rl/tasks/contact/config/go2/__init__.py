@@ -34,9 +34,9 @@ register_mjlab_task(
 
 register_mjlab_task(
   task_id="Mjlab-Contact-SlopeSoft-Unitree-Go2",
-  env_cfg=unitree_go2_slope_soft_env_cfg(),
-  play_env_cfg=unitree_go2_slope_soft_env_cfg(play=True),
-  rl_cfg=unitree_go2_ppo_runner_cfg(),
+  env_cfg=unitree_go2_ablation_paper_rewards_env_cfg(),
+  play_env_cfg=unitree_go2_ablation_paper_rewards_env_cfg(play=True),
+  rl_cfg=unitree_go2_ppo_runner_cfg(experiment_name="go2_ablation_paper_rewards"),
   runner_cls=ContactOnPolicyRunner,
 )
 
