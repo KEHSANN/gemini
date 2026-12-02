@@ -140,7 +140,11 @@ def format_latex_table(
     if any(math.isfinite(r[f"{spec[0]}_mean"]) for r in summary)
   ]
   cols = "l" + "c" * len(active_specs)
-  hdr = " & ".join(["\\textbf{Method}"] + [f"\\textbf{{{lbl.replace('%', '\\%')}}}" for _, lbl, _ in active_specs])
+  escaped_headers = ["\\textbf{Method}"]
+  for _, lbl, _ in active_specs:
+    safe_lbl = lbl.replace("%", "\\%")
+    escaped_headers.append(f"\\textbf{{{safe_lbl}}}")
+  hdr = " & ".join(escaped_headers)
   body_lines = []
   for r in summary:
     m_name = str(r["method"]).replace("_", "\\_").replace("&", "\\&")
