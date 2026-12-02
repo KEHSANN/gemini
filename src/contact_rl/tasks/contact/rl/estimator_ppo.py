@@ -481,6 +481,12 @@ class EstimatorPPO(PPO):
         and getattr(self.actor, "last_phi_hat", None) is not None
         and self.estimator_target_group in batch.observations.keys()
       ):
+        # NOTE (rsl-rl-lib 5.0.1): ``self.rnn.forward`` already calls
+        # ``unpad_trajectories(out, masks)`` before ``self.estimator`` runs, so
+        # ``phi_hat`` has shape ``[T, mini_batch_envs, 5]`` with ZERO padded
+        # steps. ``unpad_trajectories(raw_target, batch.masks)`` likewise strips
+        # all padded steps from ``[T, num_trajs, 5]`` into ``[T, mini_batch_envs, 5]``
+        # (do NOT re-index with ``batch.masks`` of shape ``[T, num_trajs]``).
         phi_hat = self.actor.last_phi_hat  # type: ignore[attr-defined]
         raw_target = batch.observations[self.estimator_target_group]
         if batch.masks is not None:
