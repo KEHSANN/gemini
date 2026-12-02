@@ -15,7 +15,7 @@
 | **Phase 2** | Independent per-foot `surface_height_at` / `surface_normal_at` / `effective_support_normal_w` + 3 new terrains (`HfUndulatingSinusoidalTerrainCfg`, `SplitStiffnessTerrainCfg`, `StepChangeStiffnessTerrainCfg`) + 50 Hz CUDA-graph-safe `update_spatial_foot_compliance` + evaluator/videos (`contact-eval-hetero`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
 | **Phase 3** | Force-dependent dynamic $d_{\text{sink,dyn},i} = \text{clip}(0.55(t_{c,i}-0.025)(F_{z,i}/55), 0, 0.052)$, fixed all 5 constant-`0.35s` `switch_dt` bugs, curriculum command duration expansion $S: [0.34, 0.36] \to [0.25, 0.55]$, empirical sinkage analyzer (`contact-analyze-sinkage`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
 | **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + Biomechanical Metrics (`CoT`, Peak Torque, Landing Impact Force, Lateral Drift, Foot-Pulling Force Osc, Stance Chatter) + 3-seed `mean ± std` CSV/MD/LaTeX aggregator (`contact-aggregate-ablations`) | `[DONE]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
-| **Phase 5** | Zero-shot standalone C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), altered `solimp`/`impratio`, `10–20 ms` FIFO delay + 2× IMU noise + `500 Hz`, 160-body physical `Compliant Spring-Damper Tiles` (`k=2200, c=85`, rigid `solref`), `30–60 N` pushes, `+2..+5 kg` payload, and 15 s live 5-gait switching (`contact-sim2sim`) | `[DONE]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
+| **Phase 5** | Zero-shot standalone C-MuJoCo CPU Cross-Solver (`Newton`/`CG`/`PGS`), altered `solimp`/`impratio`, `10–20 ms` FIFO delay + 2× IMU noise + `500 Hz`, 360-body physical `Compliant Spring-Damper Tiles` (`k=2200, c=85`, rigid `solref`), `30–60 N` pushes, `+2..+5 kg` payload, and 15 s live 5-gait switching (`contact-sim2sim`) | `[DONE]` | `v14-journal-suite`, `exp/phase5-sim2sim-cross-solver` |
 
 *(Note: All code was verified via `python -m compileall` and pure-Python/NumPy math tests `tests/test_journal_upgrades.py` on a GPU-free laptop. No GPU training or MuJoCo simulation was executed locally; run the scripts in `scripts/journal/` on your CUDA GPU server.)*
 
@@ -32,7 +32,7 @@
 | `ablation/paper-rewards-slopesoft` | Phase 4 — Baseline 1 | Runs exact L4DC-2026 Paper Rewards on our SlopeSoft curriculum + 99-dim Critic |
 | `ablation/no-sink-forgiveness` | Phase 4 — Baseline 2 | Runs $d_{\text{sink}}=0$ + `calf2` penalized (measures Foot-Pulling Instability) |
 | `ablation/no-online-estimator` | Phase 4 — Baseline 3 | Runs Phase 2+3 Heterogeneous environment without Online Estimator |
-| `exp/phase5-sim2sim-cross-solver` | Phase 5 — Sim-to-Sim | Dedicated branch highlighting standalone C-MuJoCo Cross-Solver & 160-Tile Spring-Damper validation |
+| `exp/phase5-sim2sim-cross-solver` | Phase 5 — Sim-to-Sim | Dedicated branch highlighting standalone C-MuJoCo Cross-Solver & 360-Tile Spring-Damper validation |
 
 ---
 
@@ -56,7 +56,7 @@
 | `contact-analyze-sinkage` | `src/contact_rl/scripts/analyze_sinkage.py` | Phase 3: Empirical foot sinkage vs $F_z$ across all 5 gaits (`Jump` > 2.8 cm proof) |
 | `contact-eval-hetero` | `src/contact_rl/scripts/eval_heterogeneous_terrains.py` | Phase 2: Tables, plots & MP4 videos across Undulating, Split-Stiffness, Step-Change |
 | `contact-aggregate-ablations` | `src/contact_rl/scripts/aggregate_ablations.py` | Phase 4: 3-seed `mean ± std` CSV, Markdown & LaTeX (`booktabs`) tables |
-| `contact-sim2sim` | `src/contact_rl/scripts/eval_sim2sim_cpu.py` | Phase 5: Zero-shot C-MuJoCo Cross-Solver, 160 Spring-Damper Tiles, pushes, payloads, live 5-gait switch |
+| `contact-sim2sim` | `src/contact_rl/scripts/eval_sim2sim_cpu.py` | Phase 5: Zero-shot C-MuJoCo Cross-Solver, 360 Spring-Damper Tiles, pushes, payloads, live 5-gait switch |
 | `contact-diagnose` | `src/contact_rl/scripts/diagnose.py` | Updated with `JournalMetricsTracker` (CoT, Peak Torque, Impact Force, Lateral Drift, Foot-Pulling Osc, Stance Chatter) + checkpoint architecture auto-detection |
 
 ---
@@ -77,7 +77,7 @@ BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step1_estimator_and_ablati
 # Step 2 (Fix Fig. 6 & Jump Downhill + Non-planar/Heterogeneous + Baselines 2-3)
 BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step2_dynsink_and_hetero.sh
 
-# Step 3 (Replace real hardware with C-MuJoCo Cross-Solver & 160 Mechanical Spring-Damper Tiles)
+# Step 3 (Replace real hardware with C-MuJoCo Cross-Solver & 360 Mechanical Spring-Damper Tiles)
 CKPT=/path/to/best.pt bash scripts/journal/step3_sim2sim_validation.sh
 ```
 

@@ -9,6 +9,18 @@ SEEDS=(42 43 44)
 OUT_ROOT="${OUT_ROOT:-journal_results/step2}"
 mkdir -p "$OUT_ROOT"
 
+resolve_seed_run() {
+  local exp_root="$1"
+  local run_tag="$2"
+  local match
+  match=$(ls -dt "${exp_root}"/*_"${run_tag}" "${exp_root}"/*_"${run_tag}"-* 2>/dev/null | head -n 1 || true)
+  if [ -z "$match" ]; then
+    echo "[ERROR] Could not find run directory matching ${exp_root}/*_${run_tag}" >&2
+    exit 1
+  fi
+  printf '%s\n' "$match"
+}
+
 HETERO_CSVS=()
 NOEST_CSVS=()
 NOSINK_CSVS=()
@@ -21,11 +33,11 @@ for SEED in "${SEEDS[@]}"; do
     --agent.max-iterations "$ITERS" \
     --agent.run-name "hetero_full_s${SEED}"
 
+  HETERO_RUN=$(resolve_seed_run "runs/go2_contact_hetero_journal" "hetero_full_s${SEED}")
   H_DIR="$OUT_ROOT/hetero_full_s${SEED}"
   uv run --no-sync contact-eval-hetero \
     --task Mjlab-Contact-Hetero-Journal-Unitree-Go2 \
-    --checkpoint best \
-    --run-root runs/go2_contact_hetero_journal \
+    --checkpoint "${HETERO_RUN}:best" \
     --out-dir "$H_DIR" \
     --render-videos "$([ "$SEED" = "42" ] && echo True || echo False)"
   HETERO_CSVS+=("$H_DIR/heterogeneous_report.csv")
@@ -33,14 +45,12 @@ for SEED in "${SEEDS[@]}"; do
   if [ "$SEED" = "42" ]; then
     uv run --no-sync contact-analyze-sinkage \
       --task Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2 \
-      --checkpoint best \
-      --run-root runs/go2_contact_hetero_journal \
+      --checkpoint "${HETERO_RUN}:best" \
       --out-dir "$OUT_ROOT/sinkage_analysis_s42"
 
     uv run --no-sync contact-diagnose \
       --task Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2 \
-      --checkpoint best \
-      --run-root runs/go2_contact_hetero_journal \
+      --checkpoint "${HETERO_RUN}:best" \
       --out-dir "$OUT_ROOT/fig6_and_40regimes_s42" \
       --render-videos True
   fi
@@ -52,11 +62,11 @@ for SEED in "${SEEDS[@]}"; do
     --agent.max-iterations "$ITERS" \
     --agent.run-name "ablation_nosink_s${SEED}"
 
+  NOSINK_RUN=$(resolve_seed_run "runs/go2_ablation_no_sink_forgive" "ablation_nosink_s${SEED}")
   NS_DIR="$OUT_ROOT/diag_nosink_s${SEED}"
   uv run --no-sync contact-diagnose \
     --task Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2 \
-    --checkpoint best \
-    --run-root runs/go2_ablation_no_sink_forgive \
+    --checkpoint "${NOSINK_RUN}:best" \
     --out-dir "$NS_DIR" \
     --render-videos False
   NOSINK_CSVS+=("$NS_DIR/diagnostic_report.csv")
@@ -68,11 +78,11 @@ for SEED in "${SEEDS[@]}"; do
     --agent.max-iterations "$ITERS" \
     --agent.run-name "ablation_noest_s${SEED}"
 
+  NOEST_RUN=$(resolve_seed_run "runs/go2_ablation_no_estimator" "ablation_noest_s${SEED}")
   NE_DIR="$OUT_ROOT/hetero_noest_s${SEED}"
   uv run --no-sync contact-eval-hetero \
     --task Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2 \
-    --checkpoint best \
-    --run-root runs/go2_ablation_no_estimator \
+    --checkpoint "${NOEST_RUN}:best" \
     --out-dir "$NE_DIR" \
     --render-videos False
   NOEST_CSVS+=("$NE_DIR/heterogeneous_report.csv")
