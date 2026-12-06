@@ -270,11 +270,15 @@ def update_spatial_foot_compliance(
   soft_dr: float = 0.85,
   soft_dmin: float = 0.22,
   soft_width: float = 0.048,
+  blend_half_width: float = 0.030,
+  buried_thresh_m: float = 0.012,
+  buried_full_m: float = 0.032,
+  foot_radius_m: float = 0.022,
   command_name: str = "contact",
 ) -> None:
   """Phase 2 ``mode="step"`` event: dynamically updates each foot's MuJoCo
   contact impedance (``geom_solref`` & ``geom_solimp``) in-place on GPU based on
-  each individual foot's live world ``(x_i, y_i)`` position on spatially
+  each individual foot's live world ``(x_i, y_i, z_i)`` position on spatially
   heterogeneous patches:
 
     * ``patch_type == 2`` (``Split-Stiffness``):
@@ -284,6 +288,9 @@ def update_spatial_foot_compliance(
     * ``patch_type == 4`` (``Step-Change Soft->Hard->Soft``):
         ``x1 <= x_local < x2`` -> Hard; outside -> Soft.
 
+  Uses a smooth ``±blend_half_width`` spatial transition AND an anti-detonation
+  penetration guard so a deeply sunken foot sliding across a stiffness boundary
+  never snaps abruptly to rigid ``solref`` while still underground.
   Environments on uniform patches (``patch_type in (0, 1)``) are untouched.
   CUDA-graph safe: modifies pre-expanded GPU buffers strictly in-place.
   """
@@ -314,26 +321,39 @@ def update_spatial_foot_compliance(
       torch.tensor(geom_ids, device=dev, dtype=torch.long)
     ]
 
-  foot_xy = term.foot_pos_w()[s_ids_long, :, :2]  # [M, 4, 2]
+  foot_pos = term.foot_pos_w()[s_ids_long]  # [M, 4, 3]
   orig_xy = term.env_origins[s_ids_long, :2].unsqueeze(1)  # [M, 1, 2]
-  rel_x = foot_xy[..., 0] - orig_xy[..., 0]  # [M, 4]
-  rel_y = foot_xy[..., 1] - orig_xy[..., 1]  # [M, 4]
+  rel_x = foot_pos[..., 0] - orig_xy[..., 0]  # [M, 4]
+  rel_y = foot_pos[..., 1] - orig_xy[..., 1]  # [M, 4]
 
   pt_m = ptype[s_ids_long].unsqueeze(-1)  # [M, 1]
   x1 = term.env_stiff_bounds[s_ids_long, 0:1]  # [M, 1]
   x2 = term.env_stiff_bounds[s_ids_long, 1:2]  # [M, 1]
-  in_mid = (rel_x >= x1) & (rel_x < x2)
+  dist_band = torch.minimum(rel_x - x1, x2 - rel_x)
 
-  # Determine per-foot softness mask [M, 4]
-  is_soft = torch.zeros_like(rel_x, dtype=torch.bool)
-  is_soft = torch.where(pt_m == 2, rel_y < 0.0, is_soft)
-  is_soft = torch.where(pt_m == 3, in_mid, is_soft)
-  is_soft = torch.where(pt_m == 4, ~in_mid, is_soft)
+  # Signed distance (>0 inside Soft region, <0 inside Hard region)
+  signed_soft = torch.zeros_like(rel_x)
+  signed_soft = torch.where(pt_m == 2, -rel_y, signed_soft)
+  signed_soft = torch.where(pt_m == 3, dist_band, signed_soft)
+  signed_soft = torch.where(pt_m == 4, -dist_band, signed_soft)
 
-  tc = torch.where(is_soft, soft_tc, hard_tc)
-  dr = torch.where(is_soft, soft_dr, hard_dr)
-  dmin = torch.where(is_soft, soft_dmin, hard_dmin)
-  width = torch.where(is_soft, soft_width, hard_width)
+  bw = max(float(blend_half_width), 1e-4)
+  w_soft = torch.clamp(0.5 + signed_soft / (2.0 * bw), 0.0, 1.0)
+
+  # Guard against stiffness explosion if a sunken foot slides across a Soft->Hard boundary:
+  # preserve compliance proportionally to current downward penetration while buried.
+  z_surf = term.surface_height_at(foot_pos[..., :2], s_ids_long)
+  pen = (z_surf + float(foot_radius_m)) - foot_pos[..., 2]
+  buried_span = max(float(buried_full_m) - float(buried_thresh_m), 1e-4)
+  w_buried = torch.clamp((pen - float(buried_thresh_m)) / buried_span, 0.0, 1.0)
+  w_eff = torch.nan_to_num(
+    torch.maximum(w_soft, w_buried), nan=0.5, posinf=1.0, neginf=0.0
+  )
+
+  tc = hard_tc + w_eff * (soft_tc - hard_tc)
+  dr = hard_dr + w_eff * (soft_dr - hard_dr)
+  dmin = hard_dmin + w_eff * (soft_dmin - hard_dmin)
+  width = hard_width + w_eff * (soft_width - hard_width)
 
   env_grid, geom_grid = torch.meshgrid(s_ids_int, geom_indices, indexing="ij")
   env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc
