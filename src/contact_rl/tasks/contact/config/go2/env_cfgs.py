@@ -160,6 +160,8 @@ def unitree_go2_slope_soft_env_cfg(
     },
     concatenate_terms=True,
     enable_corruption=False,
+    nan_policy="warn",
+    nan_check_per_term=False,
   )
 
   # 3. Slope-aware root reset (spawns at exact sloped Z + h0/nz + normal orientation).
@@ -213,6 +215,7 @@ def unitree_go2_slope_soft_env_cfg(
   cfg.sim.njmax = 180
   cfg.sim.mujoco.iterations = 10
   cfg.sim.mujoco.ls_iterations = 16
+  cfg.sim.mujoco.ccd_iterations = 35
 
   return cfg
 
@@ -326,9 +329,12 @@ def unitree_go2_hetero_journal_env_cfg(
       "command_name": COMMAND_NAME,
     },
   )
-  # Extra contact buffer headroom for sinusoidal heightfields + compliant sinking
+  # Extra contact buffer & solver headroom for sinusoidal heightfields + compliant sinking
   cfg.sim.nconmax = 64
-  cfg.sim.njmax = 240
+  cfg.sim.njmax = 256
+  cfg.sim.mujoco.iterations = 14
+  cfg.sim.mujoco.ls_iterations = 20
+  cfg.sim.mujoco.ccd_iterations = 35
   return cfg
 
 
