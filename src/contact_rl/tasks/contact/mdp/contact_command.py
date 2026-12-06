@@ -186,10 +186,26 @@ class ContactGoalCommand(CommandTerm):
       gtype = mj_model.geom_type[g]
       if gtype not in (mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_HFIELD):
         continue
+      # Skip visual-only color veneer overlays (contype=0, conaffinity=0).
+      if int(mj_model.geom_contype[g]) == 0 and int(mj_model.geom_conaffinity[g]) == 0:
+        continue
       gname = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+      # Recover hfield & material names too because mjlab's TerrainGenerator.compile()
+      # overwrites every geom.name in body("terrain") to "terrain_i", leaving hfield &
+      # material names intact.
+      hname = ""
+      if gtype == mujoco.mjtGeom.mjGEOM_HFIELD:
+        hid = int(mj_model.geom_dataid[g])
+        if hid >= 0:
+          hname = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_HFIELD, hid) or ""
+      mname = ""
+      mid = int(mj_model.geom_matid[g])
+      if mid >= 0:
+        mname = mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_MATERIAL, mid) or ""
+      desc = f"{gname}|{hname}|{mname}"
       gpos = np.asarray(mj_model.geom_pos[g], dtype=np.float64)
       gquat = np.asarray(mj_model.geom_quat[g], dtype=np.float64)
-      t_geoms.append((g, gname, gpos, gquat))
+      t_geoms.append((g, desc, gpos, gquat))
     if not t_geoms:
       return
 
@@ -281,6 +297,12 @@ class ContactGoalCommand(CommandTerm):
     self._terrain_patch_types = torch.tensor(patch_type, dtype=torch.long, device=self.device)
     self._terrain_patch_wave = torch.tensor(patch_wave, dtype=torch.float32, device=self.device)
     self._terrain_patch_bounds = torch.tensor(patch_bounds, dtype=torch.float32, device=self.device)
+    if any(p > 0 for p in patch_type):
+      counts = {k: patch_type.count(k) for k in range(5) if patch_type.count(k) > 0}
+      print(
+        f"[ContactGoalCommand] Cached {len(patch_type)} terrain patches (types={counts}).",
+        flush=True,
+      )
 
   def refresh_env_origins(self, env_ids: torch.Tensor) -> None:
     """Refresh ``env_origins``, ``env_normals``, and Phase 2 patch descriptors on GPU."""
@@ -640,6 +662,9 @@ class ContactGoalCommand(CommandTerm):
     self._skip_metrics.fill_(False)
     foot = self.foot_pos_w()
     dist = self.stance_adjusted_foot_dist(foot)  # [N, 4]
+    finite_mask = torch.isfinite(dist).all(dim=1).float()
+    valid = valid * finite_mask
+    dist = torch.nan_to_num(dist, nan=0.0, posinf=1.0, neginf=0.0)
     self._m_steps += valid
     self._m_track += valid * dist.mean(dim=1)
     denom = torch.clamp(self._m_steps, min=1.0)

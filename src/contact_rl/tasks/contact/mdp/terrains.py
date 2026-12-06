@@ -230,30 +230,43 @@ class SplitStiffnessTerrainCfg(SubTerrainCfg):
     qy = 0.25 * self.size[1]
     uid = uuid.uuid4().hex[:8]
 
-    # Left lane (y_local >= 0): Hard Dark Chocolate Brown
-    left_box = body.add_geom(
-      name=f"splitstiff_hard_{uid}",
+    # Bind patch metadata onto an MjSpec material name because mjlab's
+    # TerrainGenerator.compile() renames every geom in body("terrain") to "terrain_i",
+    # whereas material names remain intact on mj_model.
+    mat = spec.add_material(name=f"mat_splitstiff_{uid}")
+    mat.rgba = SOFT_LIGHT_BROWN_RGBA
+
+    # Single seamless collision slab across the entire patch (zero internal seam at y = 0).
+    col_box = body.add_geom(
+      name=f"splitstiff_col_{uid}",
       type=mujoco.mjtGeom.mjGEOM_BOX,
-      size=(cx, qy, hz),
-      pos=(cx - hz * nx, cy + qy - hz * ny, -hz * nz),
+      size=(cx, cy, hz),
+      pos=(cx - hz * nx, cy - hz * ny, -hz * nz),
+      quat=quat,
+      material=mat.name,
+      rgba=SOFT_LIGHT_BROWN_RGBA,
+      contype=1,
+      conaffinity=1,
+    )
+    # Visual-only Dark Brown overlay on left lane (y_local >= 0); contype=conaffinity=0
+    # guarantees zero phantom collision edges at y_local = 0.
+    vis_eps = 0.0005
+    left_vis = body.add_geom(
+      name=f"splitstiff_vis_hard_{uid}",
+      type=mujoco.mjtGeom.mjGEOM_BOX,
+      size=(cx, qy, 0.001),
+      pos=(cx + vis_eps * nx, cy + qy + vis_eps * ny, vis_eps * nz),
       quat=quat,
       rgba=HARD_DARK_BROWN_RGBA,
-    )
-    # Right lane (y_local < 0): Soft Light Sandy Brown
-    right_box = body.add_geom(
-      name=f"splitstiff_soft_{uid}",
-      type=mujoco.mjtGeom.mjGEOM_BOX,
-      size=(cx, qy, hz),
-      pos=(cx - hz * nx, cy - qy - hz * ny, -hz * nz),
-      quat=quat,
-      rgba=SOFT_LIGHT_BROWN_RGBA,
+      contype=0,
+      conaffinity=0,
     )
     origin = np.array([cx, cy, 0.0], dtype=np.float64)
     return TerrainOutput(
       origin=origin,
       geometries=[
-        TerrainGeometry(geom=left_box, color=HARD_DARK_BROWN_RGBA),  # type: ignore[arg-type]
-        TerrainGeometry(geom=right_box, color=SOFT_LIGHT_BROWN_RGBA),  # type: ignore[arg-type]
+        TerrainGeometry(geom=col_box, color=SOFT_LIGHT_BROWN_RGBA),  # type: ignore[arg-type]
+        TerrainGeometry(geom=left_vis, color=HARD_DARK_BROWN_RGBA),  # type: ignore[arg-type]
       ],
     )
 
@@ -264,8 +277,9 @@ class StepChangeStiffnessTerrainCfg(SubTerrainCfg):
     * ``mode="hsh"``: Hard (dx < x1) -> Soft Spongy (x1 <= dx < x2) -> Hard (dx >= x2)
     * ``mode="shs"``: Soft Spongy (dx < x1) -> Hard (x1 <= dx < x2) -> Soft (dx >= x2)
 
-  All three slabs lie on the exact same continuous surface plane (0 to 15 deg)
-  with zero geometric gap at ``x1`` and ``x2``.
+  Uses a single seamless collision slab (with a named MjSpec material carrying the
+  corridor metadata) plus non-colliding visual overlays so feet never snag on
+  internal vertical seams at ``x1`` and ``x2``.
   """
 
   slope_deg_range: tuple[float, float] = (0.0, 15.0)
@@ -292,25 +306,49 @@ class StepChangeStiffnessTerrainCfg(SubTerrainCfg):
     uid = uuid.uuid4().hex[:8]
     mode = self.mode if self.mode in ("hsh", "shs") else "hsh"
 
+    tag = f"stepstiff_{mode}_x1_{self.x1:.3f}_x2_{self.x2:.3f}_{uid}"
+    mat = spec.add_material(name=f"mat_{tag}")
+    mat.rgba = SOFT_LIGHT_BROWN_RGBA
+
+    # Single seamless full-patch collision slab (no internal box seams at x1 / x2).
+    col_box = body.add_geom(
+      name=f"{tag}_col",
+      type=mujoco.mjtGeom.mjGEOM_BOX,
+      size=(cx, cy, hz),
+      pos=(cx - hz * nx, cy - hz * ny, -hz * nz),
+      quat=quat,
+      material=mat.name,
+      rgba=SOFT_LIGHT_BROWN_RGBA,
+      contype=1,
+      conaffinity=1,
+    )
+    geoms: list[TerrainGeometry] = [
+      TerrainGeometry(geom=col_box, color=SOFT_LIGHT_BROWN_RGBA),  # type: ignore[arg-type]
+    ]
+
     segments = [
       (-cx, self.x1, HARD_DARK_BROWN_RGBA if mode == "hsh" else SOFT_LIGHT_BROWN_RGBA),
       (self.x1, self.x2, SOFT_LIGHT_BROWN_RGBA if mode == "hsh" else HARD_DARK_BROWN_RGBA),
       (self.x2, cx, HARD_DARK_BROWN_RGBA if mode == "hsh" else SOFT_LIGHT_BROWN_RGBA),
     ]
-    geoms: list[TerrainGeometry] = []
+    vis_eps = 0.0005
     for z_idx, (a, b, rgba) in enumerate(segments):
+      if rgba != HARD_DARK_BROWN_RGBA:
+        continue
       dx_mid = 0.5 * (a + b)
       seg_len = (b - a) / max(math.cos(slope_rad), 0.5)
       z_mid = dx_mid * tan_s
-      box = body.add_geom(
-        name=f"stepstiff_{mode}_x1_{self.x1:.3f}_x2_{self.x2:.3f}_z{z_idx}_{uid}",
+      vis_box = body.add_geom(
+        name=f"{tag}_vis_{z_idx}",
         type=mujoco.mjtGeom.mjGEOM_BOX,
-        size=(0.5 * seg_len, cy, hz),
-        pos=(cx + dx_mid - hz * nx, cy - hz * ny, z_mid - hz * nz),
+        size=(0.5 * seg_len, cy, 0.001),
+        pos=(cx + dx_mid + vis_eps * nx, cy + vis_eps * ny, z_mid + vis_eps * nz),
         quat=quat,
         rgba=rgba,
+        contype=0,
+        conaffinity=0,
       )
-      geoms.append(TerrainGeometry(geom=box, color=rgba))  # type: ignore[arg-type]
+      geoms.append(TerrainGeometry(geom=vis_box, color=rgba))  # type: ignore[arg-type]
 
     origin = np.array([cx, cy, 0.0], dtype=np.float64)
     return TerrainOutput(origin=origin, geometries=geoms)
