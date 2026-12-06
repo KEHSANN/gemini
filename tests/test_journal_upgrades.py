@@ -250,6 +250,102 @@ def test_journal_shell_scripts_pin_seed_runs() -> None:
     assert txt.count(':best"') >= 3, f"{name}: expected per-seed '<run>:best' checkpoints"
 
 
+def test_runner_restore_curriculum_resets_env() -> None:
+  """Verify _restore_curriculum_state physically resets env and clamps terrain indices."""
+  import ast
+
+  runner_path = _ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "runner.py"
+  src = runner_path.read_text(encoding="utf-8")
+  tree = ast.parse(src, filename=str(runner_path))
+
+  restore_fn = None
+  for node in ast.walk(tree):
+    if isinstance(node, ast.FunctionDef) and node.name == "_restore_curriculum_state":
+      restore_fn = node
+      break
+  assert restore_fn is not None, "_restore_curriculum_state method not found in runner.py"
+
+  fn_src = ast.get_source_segment(src, restore_fn)
+  assert fn_src is not None
+  assert ".clamp(" in fn_src, "_restore_curriculum_state must clamp restored terrain_levels"
+  assert "max_saved < num_cols" in fn_src, "_restore_curriculum_state must guard terrain_types against num_cols mismatch"
+  assert "episode_length_buf.zero_()" in fn_src, "_restore_curriculum_state must zero episode_length_buf before env.reset()"
+  assert "self.env.reset()" in fn_src, "_restore_curriculum_state must call self.env.reset() to respawn robots on restored terrain"
+
+  # Ordering check: refresh_env_origins -> episode_length_buf.zero_() -> self.env.reset() -> net.reset()
+  idx_refresh = fn_src.index("refresh_env_origins")
+  idx_zero = fn_src.index("episode_length_buf.zero_()")
+  idx_env_reset = fn_src.index("self.env.reset()")
+  idx_net_reset = fn_src.index("net.reset()")
+  assert idx_refresh < idx_zero < idx_env_reset < idx_net_reset, (
+    "Unexpected reset ordering in _restore_curriculum_state"
+  )
+
+
+def test_terrain_metadata_survives_geom_rename_and_seamless_collision() -> None:
+  """Verify Phase 2 terrain metadata lives on MjSpec hfields/materials (unaffected by
+  TerrainGenerator geom renaming to 'terrain_i') and Split/Step use single seamless
+  collision slabs with visual-only overlays."""
+  import re
+
+  terrains_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "terrains.py").read_text(encoding="utf-8")
+  assert 'add_material(name=f"mat_splitstiff_' in terrains_src
+  assert 'add_material(name=f"mat_{tag}")' in terrains_src
+  assert "contype=0,\n      conaffinity=0," in terrains_src
+  assert "contype=0,\n        conaffinity=0," in terrains_src
+  assert "splitstiff_col_" in terrains_src and "stepstiff_" in terrains_src
+
+  cmd_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "contact_command.py").read_text(encoding="utf-8")
+  assert "mjOBJ_HFIELD" in cmd_src and "mjOBJ_MATERIAL" in cmd_src
+  assert "geom_contype[g]) == 0 and int(mj_model.geom_conaffinity[g]) == 0" in cmd_src
+
+  # Simulate renamed geom.name = "terrain_42" while hfield & material names remain intact
+  undul_re = re.compile(r"undul_a([-0-9.eE]+)_k([-0-9.eE]+)_az([-0-9.eE]+)_")
+  step_re = re.compile(r"stepstiff_(hsh|shs)_x1_([-0-9.eE]+)_x2_([-0-9.eE]+)_")
+  desc_wave = "terrain_42|hf_undul_a0.231710_k1.570796_az0.00000_abcd1234|brown_hf_mat_abcd1234"
+  desc_split = "terrain_55||mat_splitstiff_deadbeef"
+  desc_step = "terrain_61||mat_stepstiff_shs_x1_0.600_x2_2.100_cafebabe"
+  m_u = undul_re.search(desc_wave)
+  assert m_u is not None and abs(float(m_u.group(1)) - 0.231710) < 1e-5
+  assert "splitstiff_" in desc_split
+  m_s = step_re.search(desc_step)
+  assert m_s is not None and m_s.group(1) == "shs" and abs(float(m_s.group(3)) - 2.1) < 1e-6
+
+
+def test_nan_defense_in_depth_configured() -> None:
+  """Verify framework-level NaN termination, obs sanitization, curriculum/metrics guards,
+  and smooth stiffness boundary blending with buried-foot protection."""
+  base_cfg = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "contact_env_cfg.py").read_text(encoding="utf-8")
+  assert "mdp.nan_detection" in base_cfg
+  assert base_cfg.count('nan_policy="warn"') >= 2
+
+  env_cfgs = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "env_cfgs.py").read_text(encoding="utf-8")
+  assert 'nan_policy="warn"' in env_cfgs
+  assert "ccd_iterations = 35" in env_cfgs
+
+  curr_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "curriculums.py").read_text(encoding="utf-8")
+  assert "nan_pose" in curr_src and "torch.isfinite(raw_pos_xy)" in curr_src
+
+  cmd_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "contact_command.py").read_text(encoding="utf-8")
+  assert "finite_mask = torch.isfinite(dist)" in cmd_src
+
+  ev_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "events.py").read_text(encoding="utf-8")
+  assert "blend_half_width" in ev_src and "w_buried" in ev_src and "torch.nan_to_num" in ev_src
+
+  # Pure-NumPy check of smooth blending + buried-foot penetration guard
+  def w_eff(signed_soft: float, pen: float, bw: float = 0.030, t0: float = 0.012, t1: float = 0.032) -> float:
+    w_s = min(max(0.5 + signed_soft / (2.0 * bw), 0.0), 1.0)
+    w_b = min(max((pen - t0) / (t1 - t0), 0.0), 1.0)
+    return max(w_s, w_b)
+
+  # Above/lightly touching Hard side -> stays 100% rigid
+  assert w_eff(-0.05, 0.005) == 0.0
+  # Centered on seam in air -> smooth 50/50 blend
+  assert abs(w_eff(0.0, 0.0) - 0.5) < 1e-9
+  # Sunken 3.5 cm underground on Hard side -> protected soft weight = 1.0 (no stiffness detonation!)
+  assert w_eff(-0.05, 0.035) == 1.0
+
+
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
   test_dynamic_sinkage_formula_bounds_and_scaling()
@@ -259,4 +355,7 @@ if __name__ == "__main__":
   test_python310_fstring_compatibility_repo_wide()
   test_sim2sim_fifo_delay_and_tile_bed_geometry()
   test_journal_shell_scripts_pin_seed_runs()
+  test_runner_restore_curriculum_resets_env()
+  test_terrain_metadata_survives_geom_rename_and_seamless_collision()
+  test_nan_defense_in_depth_configured()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")

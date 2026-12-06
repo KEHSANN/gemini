@@ -112,11 +112,33 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
     env_state = (raw_ckpt.get("infos") or {}).get("env_state") or {}
 
     if "terrain_levels" in env_state and len(env_state["terrain_levels"]) == n:
-      terrain.terrain_levels[:] = env_state["terrain_levels"].to(device=dev, dtype= terrain.terrain_levels.dtype)
+      terrain.terrain_levels[:] = (
+        env_state["terrain_levels"]
+        .to(device=dev, dtype=terrain.terrain_levels.dtype)
+        .clamp(0, max(num_rows - 1, 0))
+      )
       if "terrain_types" in env_state and len(env_state["terrain_types"]) == n:
-        terrain.terrain_types[:] = env_state["terrain_types"].to(device=dev, dtype=terrain.terrain_types.dtype)
+        saved_types = env_state["terrain_types"].to(
+          device=dev, dtype=terrain.terrain_types.dtype
+        )
+        max_saved = int(saved_types.max().item()) if n > 0 else 0
+        min_saved = int(saved_types.min().item()) if n > 0 else 0
+        if (
+          min_saved >= 0
+          and max_saved < num_cols
+          and int(saved_types.unique().numel()) >= num_cols
+        ):
+          terrain.terrain_types[:] = saved_types
+        else:
+          terrain.terrain_types[:] = torch.randint(
+            0, num_cols, (n,), device=dev, dtype=terrain.terrain_types.dtype
+          )
+      else:
+        terrain.terrain_types[:] = torch.randint(
+          0, num_cols, (n,), device=dev, dtype=terrain.terrain_types.dtype
+        )
       print(
-        f"[INFO] Restored saved curriculum terrain_levels (mean={terrain.terrain_levels.float().mean().item():.2f}).",
+        f"[INFO] Restored saved curriculum terrain_levels (mean={terrain.terrain_levels.float().mean().item():.2f}, num_cols={num_cols}).",
         flush=True,
       )
     elif loaded_it >= 1000:
@@ -138,6 +160,21 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
       term = cm.get_term("contact")
       if hasattr(term, "refresh_env_origins"):
         term.refresh_env_origins(torch.arange(n, device=dev, dtype=torch.long))
+
+    # Physically respawn all robots onto their restored terrain patches,
+    # re-apply level-scaled ground compliance, and re-sample footholds BEFORE
+    # iteration 1 starts (zero episode_length_buf so terrain_levels_contact's
+    # ep_len > 0 guard preserves restored levels/types verbatim).
+    if hasattr(unwrapped, "episode_length_buf") and unwrapped.episode_length_buf is not None:
+      unwrapped.episode_length_buf.zero_()
+    self.env.reset()
+    for net in (
+      getattr(self.alg, "actor", None),
+      getattr(self.alg, "critic", None),
+      getattr(self.alg, "actor_critic", None),
+    ):
+      if net is not None and hasattr(net, "reset"):
+        net.reset()
 
   def load_for_resume(self, path: str | Path, map_location: str | None = None) -> int:
     """Load full training state if shapes & optimizer match; if transferring from
