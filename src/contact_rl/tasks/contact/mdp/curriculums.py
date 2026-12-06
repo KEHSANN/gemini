@@ -79,13 +79,15 @@ def terrain_levels_contact(
   )
   straight_mask = (~term.planner.use_yaw_rate[env_ids]).float()
   expected_dist = v_cmd * (ep_len * env.step_dt) * straight_mask
+  raw_pos_xy = asset.data.root_link_pos_w[env_ids, :2]
+  nan_pose = ~torch.isfinite(raw_pos_xy).all(dim=-1)
   actual_dist = torch.norm(
-    asset.data.root_link_pos_w[env_ids, :2] - term.env_origins[env_ids, :2], dim=-1
+    torch.nan_to_num(raw_pos_xy, nan=0.0) - term.env_origins[env_ids, :2], dim=-1
   )
-  walked_ok = (expected_dist < 0.80) | (actual_dist >= 0.40 * expected_dist)
+  walked_ok = ((expected_dist < 0.80) | (actual_dist >= 0.40 * expected_dist)) & (~nan_pose)
 
-  move_up = has_run & survived & good_track & walked_ok
-  move_down = has_run & (fell_early | (track_err > demote_tracking_err)) & (~move_up)
+  move_up = has_run & survived & good_track & walked_ok & (~nan_pose)
+  move_down = has_run & (fell_early | nan_pose | (track_err > demote_tracking_err)) & (~move_up)
 
   # Rotate sub-terrain column (flat mat vs 6 slope azimuth directions) so no
   # environment is permanently stuck in a single slope direction or flat column.

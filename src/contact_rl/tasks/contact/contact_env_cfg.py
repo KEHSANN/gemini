@@ -106,11 +106,15 @@ def make_contact_env_cfg(actor_imu: bool = True) -> ManagerBasedRlEnvCfg:
       terms=actor_terms,
       concatenate_terms=True,
       enable_corruption=True,
+      nan_policy="warn",
+      nan_check_per_term=False,
     ),
     "critic": ObservationGroupCfg(
       terms=critic_terms,
       concatenate_terms=True,
       enable_corruption=False,
+      nan_policy="warn",
+      nan_check_per_term=False,
     ),
   }
 
@@ -344,6 +348,7 @@ def make_contact_env_cfg(actor_imu: bool = True) -> ManagerBasedRlEnvCfg:
       func=mdp.bad_orientation,
       params={"limit_angle": math.radians(80.0)},
     ),
+    "nan_term": TerminationTermCfg(func=mdp.nan_detection),
   }
 
   ##
