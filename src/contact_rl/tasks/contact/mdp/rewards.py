@@ -98,6 +98,27 @@ def _continuous_yaw_target(term: ContactGoalCommand) -> tuple[torch.Tensor, torc
   return w_cmd, yaw_target
 
 
+def _soft_swing_clearance_bonus(
+  term: ContactGoalCommand,
+  gain: float = 0.65,
+  max_bonus: float = 0.035,
+) -> torch.Tensor:
+  """Per-foot extra swing arch clearance ``[N, 4]`` on soft compliant ground.
+
+  Compensates for the 3-5 cm initial depth a stance foot sinks into spongy
+  surfaces so swinging feet lift cleanly above rising undulating wave slopes
+  instead of snagging during detach (zero on hard ground and zero when
+  ``sink_mode == 'none'`` for fair Phase 4 ablations).
+  """
+  if getattr(term.cfg, "sink_mode", "static") == "none":
+    return torch.zeros((term.num_envs, 4), device=term.device)
+  if hasattr(term, "foot_compliance"):
+    tc_feet = term.foot_compliance[:, :, 0]  # [N, 4]
+  else:
+    tc_feet = term.ground_compliance[:, 0].unsqueeze(-1).expand(-1, 4)
+  return torch.clamp((tc_feet - 0.025) * float(gain), min=0.0, max=float(max_bonus))
+
+
 def _swing_reference_pos(
   term: ContactGoalCommand,
   clearance_height: float = 0.095,
@@ -105,7 +126,8 @@ def _swing_reference_pos(
   """Compute the smooth 3D cycloidal reference trajectory ``[N, 4, 3]`` for
   swinging feet from lift-off ``prev_foot_xy`` (at ``s = switch_dt``) to
   touchdown ``goal_pos_w[:, :, 0, :]`` (at ``s = 0``), following the sloped
-  terrain surface elevation along the step!
+  terrain surface elevation along the step (with per-foot soft-ground clearance
+  compensation so sunken feet clear rising undulating crests cleanly).
   """
   pl = term.planner
   goal = term.goal_pos_w[:, :, 0, :]  # [N, 4, 3]
@@ -118,10 +140,11 @@ def _swing_reference_pos(
   xy_des = start_xy + alpha * (goal[:, :, :2] - start_xy)  # [N, 4, 2]
 
   # Evaluate the terrain surface elevation directly under xy_des(u) so the
-  # swing arch follows uphill/downhill slopes up to 20 degrees seamlessly!
+  # swing arch follows uphill/downhill slopes and undulating waves seamlessly!
   z_surf = term.surface_height_at(xy_des).unsqueeze(-1)  # [N, 4, 1]
+  extra_clear = _soft_swing_clearance_bonus(term).unsqueeze(-1)  # [N, 4, 1]
   z_land = z_surf + float(term.cfg.foot_target_height)
-  z_peak = z_surf + clearance_height
+  z_peak = z_surf + clearance_height + extra_clear
   z_des = z_land + (z_peak - z_land) * torch.sin(math.pi * u)  # [N, 4, 1]
   return torch.cat([xy_des, z_des], dim=-1)  # [N, 4, 3]
 
@@ -259,7 +282,8 @@ def contact_foot_clearance(
   foot_pos = asset.data.site_pos_w[:, term.foot_site_ids, :]  # [N, 4, 3]
   z_surf = term.surface_height_at(foot_pos[:, :, :2])  # [N, 4]
   foot_clearance_above_surf = foot_pos[:, :, 2] - z_surf
-  deficit_sq = torch.square(torch.clamp(target_height - foot_clearance_above_surf, min=0.0))
+  target_eff = target_height + _soft_swing_clearance_bonus(term)  # [N, 4]
+  deficit_sq = torch.square(torch.clamp(target_eff - foot_clearance_above_surf, min=0.0))
   return (torch.exp(-deficit_sq / 0.0020) * detach.float()).sum(dim=1)
 
 
@@ -401,9 +425,14 @@ def base_height_below(
       z_surf = term.surface_height_at(pos[:, :2])
       if allow_soft_sink:
         if hasattr(term, "compute_foot_sink_allowance"):
-          soft_sink = term.compute_foot_sink_allowance().max(dim=1).values
+          # Cap torso forgiveness to mean sinkage <= 2.8 cm (rather than peak single-foot
+          # 5.2 cm) and halve on undulating waves (ptype == 1) so the belly never clips
+          # convex sinusoidal wave crests!
+          soft_sink = torch.clamp(term.compute_foot_sink_allowance().mean(dim=1), max=0.028)
         else:
           soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028)
+        if hasattr(term, "env_patch_type"):
+          soft_sink = torch.where(term.env_patch_type == 1, 0.5 * soft_sink, soft_sink)
       else:
         soft_sink = 0.0
       z = z - z_surf + soft_sink
@@ -454,9 +483,14 @@ def knee_height_below(
       z_surf = term.surface_height_at(pos[:, :, :2])
       if allow_soft_sink:
         if hasattr(term, "compute_foot_sink_allowance"):
-          soft_sink = term.compute_foot_sink_allowance()
+          # Cap knee forgiveness <= 2.8 cm and halve on undulating waves (ptype == 1)
+          # to prevent knees/thighs from scraping convex wave crests on soft ground.
+          soft_sink = torch.clamp(term.compute_foot_sink_allowance(), max=0.028)
         else:
           soft_sink = torch.clamp((term.ground_compliance[:, 0] - 0.025) * 0.55, min=0.0, max=0.028).unsqueeze(-1)
+        if hasattr(term, "env_patch_type"):
+          is_undul = (term.env_patch_type == 1).unsqueeze(-1)
+          soft_sink = torch.where(is_undul, 0.5 * soft_sink, soft_sink)
       else:
         soft_sink = 0.0
       z = z - z_surf + soft_sink

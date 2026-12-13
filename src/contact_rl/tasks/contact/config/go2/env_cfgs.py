@@ -319,8 +319,21 @@ def unitree_go2_hetero_journal_env_cfg(
   cfg.scene.terrain = TerrainEntityCfg(
     terrain_type="generator",
     terrain_generator=replace(mdp.HETEROGENEOUS_SLOPE_SOFT_TERRAINS_CFG),
-    max_init_terrain_level=None if play else 1,
+    max_init_terrain_level=None if play else 3,
   )
+  # Boost soft-ground sampling & compliance depth specifically on undulating
+  # sinusoidal columns (ptype == 1) so Undulating 20° Soft receives ample exposure.
+  for ev_name in ("ground_compliance_startup", "ground_compliance_reset"):
+    if ev_name in cfg.events:
+      ev = cfg.events[ev_name]
+      cfg.events[ev_name] = replace(
+        ev,
+        params={
+          **dict(ev.params),
+          "undulating_soft_prob": 0.65,
+          "undulating_min_level_scale": 0.60,
+        },
+      )
   cfg.events["spatial_foot_compliance"] = EventTermCfg(
     mode="step",
     func=mdp.update_spatial_foot_compliance,

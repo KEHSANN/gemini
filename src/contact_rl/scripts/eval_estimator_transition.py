@@ -257,7 +257,10 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
     SOFT_LIGHT_BROWN_RGBA,
     _quat_from_normal,
   )
-  from contact_rl.tasks.contact.rl.estimator_ppo import unscale_phi_hat
+  from contact_rl.tasks.contact.rl.estimator_ppo import (
+    auto_match_actor_cfg_to_checkpoint,
+    unscale_phi_hat,
+  )
   from contact_rl.utils import checkpoints as ck
   from contact_rl.utils import runtime as rt
   from contact_rl.utils.policy_state import reset_recurrent_state
@@ -330,6 +333,7 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
 
   env_cfg = load_env_cfg(args.task, play=True)
   agent_cfg = load_rl_cfg(args.task)
+  agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, snap_ckpt)
   env_cfg.scene.num_envs = int(args.num_envs)
   env_cfg.episode_length_s = float(args.episode_s)
   env_cfg.scene.terrain = TerrainEntityCfg(

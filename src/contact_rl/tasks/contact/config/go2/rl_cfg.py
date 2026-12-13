@@ -40,22 +40,24 @@ class RslRlRnnModelCfg(RslRlModelCfg):
 
 @dataclass
 class RslRlEstimatorRnnModelCfg(RslRlRnnModelCfg):
-  """Phase 1: ``RNNModel`` augmented with a lightweight online terrain &
-  compliance estimator head (``256 -> 64 -> 5``) predicting
-  ``phi_hat = (n_x, n_y, n_z, t_c/0.08, d_r)`` from GRU hidden state."""
+  """Phase 1+2: ``RNNModel`` augmented with a lightweight online terrain &
+  per-foot compliance estimator head (``256 -> 64 -> 8``) predicting
+  ``phi_hat = (n_x, n_y, n_z, t_c_FL/0.08, t_c_FR/0.08, t_c_RL/0.08, t_c_RR/0.08, d_r)``
+  from GRU hidden state."""
 
   class_name: str = "contact_rl.tasks.contact.rl.estimator_ppo:EstimatorRNNModel"
-  estimator_dim: int = 5
+  estimator_dim: int = 8
   estimator_hidden_dims: tuple[int, ...] = (64,)
   inject_estimate_into_actor: bool = True
 
 
 @dataclass
 class RslRlEstimatorPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
-  """Phase 1: ``PPO`` extended with supervised estimator MSE loss ``L_est``."""
+  """Phase 1+2: ``PPO`` extended with weighted supervised estimator loss ``L_est``."""
 
   class_name: str = "contact_rl.tasks.contact.rl.estimator_ppo:EstimatorPPO"
   estimator_loss_coef: float = 0.75
+  estimator_tc_loss_weight: float = 2.0
   estimator_target_group: str = "estimator_target"
 
 
@@ -64,6 +66,7 @@ def unitree_go2_ppo_runner_cfg(
   use_estimator: bool = False,
   inject_estimate_into_actor: bool = True,
   estimator_loss_coef: float = 0.75,
+  estimator_tc_loss_weight: float = 2.0,
   experiment_name: str | None = None,
 ) -> RslRlOnPolicyRunnerCfg:
   """PPO runner cfg with running observation normalisation and fast schedule.
@@ -82,7 +85,7 @@ def unitree_go2_ppo_runner_cfg(
       rnn_type="gru",
       rnn_hidden_dim=256,
       rnn_num_layers=1,
-      estimator_dim=5,
+      estimator_dim=8,
       estimator_hidden_dims=(64,),
       inject_estimate_into_actor=inject_estimate_into_actor,
       distribution_cfg={
@@ -106,6 +109,7 @@ def unitree_go2_ppo_runner_cfg(
       max_grad_norm=1.0,
       normalize_advantage_per_mini_batch=True,
       estimator_loss_coef=estimator_loss_coef,
+      estimator_tc_loss_weight=estimator_tc_loss_weight,
       estimator_target_group="estimator_target",
     )
   else:

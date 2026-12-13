@@ -165,6 +165,79 @@ def render_hetero_summary_png(
     pass
 
 
+def render_per_foot_compliance_png(
+  traces: dict[str, dict[str, np.ndarray]],
+  out_png: Path,
+  ckpt_name: str,
+  gait_name: str,
+) -> None:
+  """Render a 2x2 publication figure showing online per-foot compliance t_c(t)
+  estimation (FL, FR, RL, RR) on Split-Stiffness, Step-Change, and Undulating Soft."""
+  if not traces:
+    return
+  out_png.parent.mkdir(parents=True, exist_ok=True)
+  try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    order = [
+      ("03_split_stiffness", "Split-Stiffness (Left Hard / Right Soft)"),
+      ("04_step_change_hsh", "Step-Change (Hard → Soft → Hard)"),
+      ("05_step_change_shs", "Step-Change (Soft → Hard → Soft)"),
+      ("02_undulating_20deg_soft", "Undulating Wave 20° (Soft)"),
+    ]
+    present = [(k, title) for k, title in order if k in traces]
+    if not present:
+      return
+
+    ncols = 2 if len(present) > 1 else 1
+    nrows = (len(present) + ncols - 1) // ncols
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6.8 * ncols, 3.8 * nrows), dpi=220, squeeze=False)
+    foot_labels = ("FL (Left-Front)", "FR (Right-Front)", "RL (Left-Rear)", "RR (Right-Rear)")
+    foot_colors = ("#1f77b4", "#d62728", "#17becf", "#ff7f0e")
+
+    for idx, (rkey, rtitle) in enumerate(present):
+      ax = axes[idx // ncols][idx % ncols]
+      tr = traces[rkey]
+      t_s = tr["t_s"]
+      true_f = tr["true_tc_ms"]  # [T, 4]
+      est_f = tr["est_tc_ms"]  # [T, 4]
+      valid = tr["valid_mask"]  # [T] bool
+      if np.any(valid):
+        t_s = t_s[valid]
+        true_f = true_f[valid]
+        est_f = est_f[valid]
+      for fi in range(4):
+        col = foot_colors[fi]
+        ax.plot(t_s, true_f[:, fi], linestyle="--", linewidth=1.3, color=col, alpha=0.65)
+        ax.plot(t_s, est_f[:, fi], linestyle="-", linewidth=1.9, color=col, label=foot_labels[fi])
+      rmse_all = float(np.sqrt(np.mean((est_f - true_f) ** 2))) if len(t_s) > 0 else float("nan")
+      ax.set_title(f"{rtitle}  (Per-Foot RMSE={rmse_all:.1f} ms)", fontsize=9.8, fontweight="bold")
+      ax.set_xlabel("Time (s)", fontsize=8.5)
+      ax.set_ylabel("Compliance $t_c$ (ms)", fontsize=8.5)
+      ax.set_ylim(8.0, 88.0)
+      ax.grid(True, linestyle=":", alpha=0.45)
+      if idx == 0:
+        ax.legend(loc="upper right", fontsize=7.5, framealpha=0.9, ncol=2)
+
+    for idx in range(len(present), nrows * ncols):
+      axes[idx // ncols][idx % ncols].axis("off")
+
+    fig.suptitle(
+      f"Online Per-Foot Ground Compliance Estimation — Solid: Estimated, Dashed: Ground Truth "
+      f"({gait_name.upper()}, {ckpt_name})",
+      fontsize=10.8,
+      fontweight="bold",
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.savefig(out_png)
+    plt.close(fig)
+  except ImportError:
+    pass
+
+
 def run_hetero_eval(args: argparse.Namespace) -> Path:
   import torch
   from mjlab.envs import ManagerBasedRlEnv
@@ -269,6 +342,15 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
     max_steps = int(round(float(args.episode_s) / env.step_dt))
     video_steps = min(max_steps, int(round(float(args.video_seconds) / env.step_dt)))
     has_estimator = hasattr(policy, "estimator")
+    oracle_mode = str(getattr(args, "oracle_estimator", "none")).lower()
+    trace_gait = "trot" if "trot" in gaits else gaits[0]
+    trace_regimes = {
+      "02_undulating_20deg_soft",
+      "03_split_stiffness",
+      "04_step_change_hsh",
+      "05_step_change_shs",
+    }
+    per_foot_traces: dict[str, dict[str, np.ndarray]] = {}
 
     all_rows: list[dict[str, Any]] = []
 
@@ -355,7 +437,15 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
         sum_illegal = torch.zeros(num_envs, device=device)
         est_slope_sq_sum = 0.0
         est_tc_sq_sum = 0.0
-        est_steps = 0
+        est_per_foot_tc_sq_sum = 0.0
+        est_active_count = 0.0
+
+        record_trace = bool(has_estimator and gname == trace_gait and regime.key in trace_regimes)
+        if record_trace:
+          tr_t = np.zeros(max_steps, dtype=np.float64)
+          tr_true_tc = np.zeros((max_steps, num_envs, 4), dtype=np.float64)
+          tr_est_tc = np.zeros((max_steps, num_envs, 4), dtype=np.float64)
+          tr_active = np.zeros((max_steps, num_envs), dtype=bool)
 
         clip_name = f"{regime.key}_{gname}.mp4"
         writer = StreamingVideoWriter(video_dir / clip_name, fps=fps) if render_videos else None
@@ -365,17 +455,72 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
             if regime.is_spatial_compliance:
               update_spatial_foot_compliance(env, None, asset_cfg=foot_asset_cfg, command_name="contact")
 
+            # Optional causal diagnostic override (--oracle-estimator tc_only | full)
+            if has_estimator and oracle_mode != "none":
+              n_true_w = term.effective_support_normal_w()
+              yaw = robot.data.heading_w
+              cy, sy = torch.cos(yaw), torch.sin(yaw)
+              nx_b = cy * n_true_w[:, 0] + sy * n_true_w[:, 1]
+              ny_b = -sy * n_true_w[:, 0] + cy * n_true_w[:, 1]
+              nz_b = n_true_w[:, 2]
+              tc_feet_norm = term.foot_compliance[:, :, 0] / 0.08
+              dr_mean = term.foot_compliance[:, :, 1].mean(dim=1)
+              est_dim = int(getattr(policy, "estimator_dim", 8))
+              if est_dim >= 8:
+                phi_oracle = torch.cat(
+                  [
+                    torch.stack([nx_b, ny_b, nz_b], dim=-1),
+                    tc_feet_norm,
+                    dr_mean.unsqueeze(-1),
+                  ],
+                  dim=-1,
+                )
+              else:
+                phi_oracle = torch.stack(
+                  [nx_b, ny_b, nz_b, tc_feet_norm.mean(dim=1), dr_mean], dim=-1
+                )
+              policy.override_phi_hat = phi_oracle  # type: ignore[attr-defined]
+              if oracle_mode == "tc_only":
+                mask = torch.zeros(est_dim, dtype=torch.bool, device=device)
+                mask[3:] = True
+                policy.override_phi_mask = mask.unsqueeze(0)  # type: ignore[attr-defined]
+              else:
+                policy.override_phi_mask = None  # type: ignore[attr-defined]
+            elif has_estimator:
+              policy.override_phi_hat = None  # type: ignore[attr-defined]
+              policy.override_phi_mask = None  # type: ignore[attr-defined]
+
             i_con = term.current_contact_goal.clone()
+            active_pre = ~ep_done
             actions = policy(obs)
 
             if has_estimator and getattr(policy, "last_phi_hat", None) is not None:
               pred = unscale_phi_hat(policy.last_phi_hat)  # type: ignore[attr-defined]
               n_true = term.effective_support_normal_w()
               true_s_deg = torch.acos(torch.clamp(n_true[:, 2], -1.0, 1.0)) * (180.0 / math.pi)
-              true_tc = term.foot_compliance[:, :, 0].mean(dim=1)
-              est_slope_sq_sum += float(torch.mean((pred["slope_deg"] - true_s_deg) ** 2).item())
-              est_tc_sq_sum += float(torch.mean((1000.0 * (pred["timeconst_s"] - true_tc)) ** 2).item())
-              est_steps += 1
+              true_tc_feet = term.foot_compliance[:, :, 0]  # [N, 4]
+              true_tc_mean = true_tc_feet.mean(dim=1)  # [N]
+
+              # Mask RMSE strictly by living (active_pre) environments so fallen &
+              # auto-reset robots (whose GRU state was just zeroed) never bias RMSE!
+              act_f = active_pre.float()
+              n_act = float(act_f.sum().item())
+              if n_act > 0.0:
+                est_slope_sq_sum += float(
+                  (act_f * (pred["slope_deg"] - true_s_deg) ** 2).sum().item()
+                )
+                est_tc_sq_sum += float(
+                  (act_f * (1000.0 * (pred["timeconst_s"] - true_tc_mean)) ** 2).sum().item()
+                )
+                per_foot_sq = ((1000.0 * (pred["foot_timeconst_s"] - true_tc_feet)) ** 2).mean(dim=1)
+                est_per_foot_tc_sq_sum += float((act_f * per_foot_sq).sum().item())
+                est_active_count += n_act
+
+              if record_trace:
+                tr_t[step_i] = step_i * env.step_dt
+                tr_true_tc[step_i] = (1000.0 * true_tc_feet).cpu().numpy()
+                tr_est_tc[step_i] = (1000.0 * pred["foot_timeconst_s"]).cpu().numpy()
+                tr_active[step_i] = active_pre.cpu().numpy()
 
             obs, _, dones, _ = venv.step(actions)
             fell_now = (
@@ -421,6 +566,21 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
         if writer is not None:
           writer.close()
 
+        if has_estimator:
+          policy.override_phi_hat = None  # type: ignore[attr-defined]
+          policy.override_phi_mask = None  # type: ignore[attr-defined]
+
+        if record_trace:
+          # Pick the first fully surviving robot (prefer env 0) for crisp step transitions.
+          surv_ids = torch.nonzero(~ep_fell, as_tuple=False).squeeze(-1)
+          rep_idx = int(surv_ids[0].item()) if len(surv_ids) > 0 else 0
+          per_foot_traces[regime.key] = {
+            "t_s": tr_t,
+            "true_tc_ms": tr_true_tc[:, rep_idx, :],
+            "est_tc_ms": tr_est_tc[:, rep_idx, :],
+            "valid_mask": tr_active[:, rep_idx],
+          }
+
         denom = torch.clamp(ep_steps, min=1.0)
         mean_trk = sum_track / denom
         mean_ham = sum_hamming / denom
@@ -441,15 +601,16 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
           "hamming_error": round(float(mean_ham.mean().item()), 3),
           "illegal_contact_pct": round(100.0 * float((sum_illegal / denom).mean().item()), 2),
           **jm,
-          "est_slope_rmse_deg": round(math.sqrt(est_slope_sq_sum / est_steps), 3) if est_steps > 0 else float("nan"),
-          "est_tc_rmse_ms": round(math.sqrt(est_tc_sq_sum / est_steps), 3) if est_steps > 0 else float("nan"),
+          "est_slope_rmse_deg": round(math.sqrt(est_slope_sq_sum / est_active_count), 3) if est_active_count > 0 else float("nan"),
+          "est_tc_rmse_ms": round(math.sqrt(est_tc_sq_sum / est_active_count), 3) if est_active_count > 0 else float("nan"),
+          "est_per_foot_tc_rmse_ms": round(math.sqrt(est_per_foot_tc_sq_sum / est_active_count), 3) if est_active_count > 0 else float("nan"),
           "video_file": clip_name if render_videos else "",
         }
         all_rows.append(row)
         print(
           f"[hetero | {regime.title:33s} | {gname:5s}] "
           f"Surv={row['survival_rate_pct']:5.1f}%  Track={row['tracking_error_cm']:5.1f}cm  "
-          f"Ham={row['hamming_error']:4.2f}  CoT={row['cot']:5.3f}",
+          f"Ham={row['hamming_error']:4.2f}  tcRMSE={row['est_per_foot_tc_rmse_ms']:4.1f}ms  CoT={row['cot']:5.3f}",
           flush=True,
         )
 
@@ -461,6 +622,33 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
 
     png_path = out_dir / "heterogeneous_summary.png"
     render_hetero_summary_png(all_rows, gaits, png_path, src_ckpt.name)
+
+    if per_foot_traces:
+      pf_png = out_dir / "per_foot_compliance_estimation.png"
+      render_per_foot_compliance_png(per_foot_traces, pf_png, src_ckpt.name, trace_gait)
+      pf_csv = out_dir / "per_foot_compliance_traces.csv"
+      with open(pf_csv, "w", newline="", encoding="utf-8") as f:
+        fw = csv.writer(f)
+        fw.writerow([
+          "condition_key", "gait", "t_s",
+          "true_tc_FL_ms", "true_tc_FR_ms", "true_tc_RL_ms", "true_tc_RR_ms",
+          "est_tc_FL_ms", "est_tc_FR_ms", "est_tc_RL_ms", "est_tc_RR_ms",
+        ])
+        for rkey, tr in per_foot_traces.items():
+          valid = tr["valid_mask"]
+          for k in range(len(tr["t_s"])):
+            if not valid[k]:
+              continue
+            fw.writerow([
+              rkey,
+              trace_gait,
+              round(float(tr["t_s"][k]), 4),
+              *(round(float(v), 3) for v in tr["true_tc_ms"][k]),
+              *(round(float(v), 3) for v in tr["est_tc_ms"][k]),
+            ])
+      print(f"[DONE] Saved per-foot plot     : {pf_png.resolve()}")
+      print(f"[DONE] Saved per-foot traces   : {pf_csv.resolve()}")
+
     print(f"[DONE] Saved heterogeneous CSV : {csv_path.resolve()}")
     print(f"[DONE] Saved heterogeneous PNG : {png_path.resolve()}")
     return out_dir
@@ -483,6 +671,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
   p.add_argument("--video-width", type=int, default=640)
   p.add_argument("--video-height", type=int, default=480)
   p.add_argument("--render-videos", type=lambda x: str(x).lower() not in ("0", "false", "no"), default=True)
+  p.add_argument(
+    "--oracle-estimator",
+    choices=("none", "tc_only", "full"),
+    default="none",
+    help="Diagnostic mode: inject ground-truth compliance (tc_only) or full phi_true (full) into the actor.",
+  )
   p.add_argument("--device", default=None)
   p.add_argument("--gaits", nargs="*", default=None)
   return p

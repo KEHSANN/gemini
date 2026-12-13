@@ -103,11 +103,11 @@ def estimator_target_privileged(
   command_name: str = "contact",
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Supervised target ``phi_true_t`` for Phase 1 online terrain & compliance
-  estimator, shape ``[N, 5]``:
-      ``(n_x_b, n_y_b, n_z_b, t_c / 0.08, d_r)``
+  """Supervised target ``phi_true_t`` for Phase 1+2 online terrain & per-foot
+  compliance estimator, shape ``[N, 8]``:
+      ``(n_x_b, n_y_b, n_z_b, t_c_FL/0.08, t_c_FR/0.08, t_c_RL/0.08, t_c_RR/0.08, d_r)``
   Never fed into the Actor observation group — only stored in ``RolloutStorage``
-  under ``estimator_target`` to compute ``L_est = MSE(phi_hat, phi_true)``.
+  under ``estimator_target`` to compute weighted ``L_est``.
   """
   term = env.command_manager.get_term(command_name)
   assert isinstance(term, ContactGoalCommand)
@@ -121,9 +121,17 @@ def estimator_target_privileged(
   nz_b = n_w[:, 2]
 
   if hasattr(term, "foot_compliance"):
-    tc_norm = term.foot_compliance[:, :, 0].mean(dim=1) / 0.08
+    tc_feet_norm = term.foot_compliance[:, :, 0] / 0.08  # [N, 4] (FL, FR, RL, RR)
     dampratio = term.foot_compliance[:, :, 1].mean(dim=1)
   else:
-    tc_norm = term.ground_compliance[:, 0] / 0.08
-    dampratio = getattr(term, "ground_dampratio", torch.ones_like(tc_norm))
-  return torch.stack([nx_b, ny_b, nz_b, tc_norm, dampratio], dim=-1)
+    tc_mean = term.ground_compliance[:, 0] / 0.08
+    tc_feet_norm = tc_mean.unsqueeze(-1).expand(-1, 4)
+    dampratio = getattr(term, "ground_dampratio", torch.ones_like(tc_mean))
+  return torch.cat(
+    [
+      torch.stack([nx_b, ny_b, nz_b], dim=-1),
+      tc_feet_norm,
+      dampratio.unsqueeze(-1),
+    ],
+    dim=-1,
+  )

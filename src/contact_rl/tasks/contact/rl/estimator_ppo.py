@@ -1,26 +1,29 @@
-"""Phase 1: Online Terrain & Compliance Estimator for the Blind GRU Actor.
+"""Phase 1+2: Online Terrain & Per-Foot Compliance Estimator for the Blind GRU Actor.
 
 Implements concurrent policy + state-estimator learning on top of
 ``rsl-rl-lib 5.0.1`` (``RNNModel`` + ``PPO``):
 
-* A lightweight MLP head (``256 -> 64 -> 5``) attached to the Actor's GRU hidden
-  representation ``h_t`` predicts the 5D privileged terrain & compliance vector:
-      phi_hat_t = (n_x_b, n_y_b, n_z_b, t_c / 0.08, d_r)
+* A lightweight MLP head (``256 -> 64 -> 8``) attached to the Actor's GRU hidden
+  representation ``h_t`` predicts the 8D privileged terrain & per-foot compliance vector:
+      phi_hat_t = (n_x_b, n_y_b, n_z_b, t_c_FL/0.08, t_c_FR/0.08, t_c_RL/0.08, t_c_RR/0.08, d_r)
   using **only** the blind 87-dim proprioceptive + IMU + contact-goal history.
-* During PPO updates, ``EstimatorPPO`` adds the supervised regression loss
-      L_est = MSE(phi_hat_t, phi_true_t)
-  weighted by ``estimator_loss_coef`` (default ``0.75``) to the total loss,
-  shaping both the GRU latent representation and the estimator head.
+  (Also remains 100% backward-compatible with legacy 5D mean-compliance checkpoints.)
+* During PPO updates, ``EstimatorPPO`` adds the weighted supervised regression loss
+      L_est = WeightedMSE(phi_hat_t, phi_true_t)
+  with ``estimator_tc_loss_weight = 2.0`` (giving per-foot compliance 2x relative
+  priority over slope/damping while normalizing mean weight to 1.0) weighted by
+  ``estimator_loss_coef`` (default ``0.75``).
 * When ``inject_estimate_into_actor=True`` (default), the calibrated estimate
-  ``phi_hat_t.detach()`` is concatenated with ``h_t`` (``256 + 5 = 261`` dims)
+  ``phi_hat_t.detach()`` is concatenated with ``h_t`` (``256 + 8 = 264`` dims)
   before the Actor's action MLP head so the policy directly leverages online
-  slope and ground compliance estimates without letting PPO surrogate gradients
+  slope and per-foot compliance estimates without letting PPO surrogate gradients
   distort the physical calibration of ``phi_hat_t`` (Ji et al., IEEE RA-L 2022).
-* ``adapt_legacy_actor_state_dict`` guarantees zero-shock transfer from legacy
-  256-dim checkpoints (``model_7800.pt`` and ``model_28100.pt``) by copying the
-  pretrained ``(512, 256)`` first MLP layer into ``[:, :256]`` and zeroing the
-  5 new feedback columns ``[:, 256:261]`` so the policy output at iteration 0
-  is identical to the source checkpoint.
+* ``adapt_legacy_actor_state_dict`` guarantees zero-shock transfer from BOTH:
+  - legacy 256-dim checkpoints (``model_7800.pt``, ``model_28100.pt``), AND
+  - legacy 5D estimator checkpoints (e.g. ``model_34700.pt``) into the new 8D
+    per-foot estimator by replicating the learned ``t_c`` row across all 4 feet
+    and splitting the corresponding ``mlp.0`` column by ``0.25`` each so
+    iteration-0 policy outputs match the source checkpoint identically!
 """
 
 from __future__ import annotations
@@ -39,29 +42,43 @@ from rsl_rl.models.rnn_model import RNNModel
 from rsl_rl.modules import HiddenState
 from rsl_rl.utils import unpad_trajectories
 
-ESTIMATOR_DIM: int = 5
+ESTIMATOR_DIM: int = 8
+LEGACY_ESTIMATOR_DIM: int = 5
 ESTIMATOR_TC_SCALE: float = 0.08
 
 
 def unscale_phi_hat(phi_hat: torch.Tensor) -> dict[str, torch.Tensor]:
-  """Convert normalized 5D estimator output ``(..., 5)`` to physical quantities.
+  """Convert normalized 8D (per-foot) or legacy 5D (mean) estimator output to
+  physical quantities.
 
   Returns a dict with:
-    * ``normal_b``  : unit normal in yaw-aligned base frame ``(..., 3)``
-    * ``slope_deg`` : inferred slope inclination angle in degrees ``(...)``
-    * ``timeconst_s`` : MuJoCo ``solref[0]`` compliance time constant in seconds ``(...)``
-    * ``dampratio`` : MuJoCo ``solref[1]`` damping ratio ``(...)``
+    * ``normal_b``        : unit normal in yaw-aligned base frame ``(..., 3)``
+    * ``slope_deg``       : inferred slope inclination angle in degrees ``(...)``
+    * ``foot_timeconst_s``: per-foot ``solref[0]`` in seconds ``(..., 4)`` (FL, FR, RL, RR)
+    * ``timeconst_s``     : mean ``solref[0]`` compliance time constant in seconds ``(...)``
+    * ``dampratio``       : MuJoCo ``solref[1]`` damping ratio ``(...)``
   """
   raw_n = phi_hat[..., 0:3]
   norm = torch.clamp(torch.norm(raw_n, dim=-1, keepdim=True), min=1e-6)
   normal_b = raw_n / norm
   nz_clamped = torch.clamp(normal_b[..., 2], min=-1.0, max=1.0)
   slope_deg = torch.acos(nz_clamped) * (180.0 / math.pi)
-  timeconst_s = torch.clamp(phi_hat[..., 3] * ESTIMATOR_TC_SCALE, min=0.005, max=0.15)
-  dampratio = torch.clamp(phi_hat[..., 4], min=0.2, max=2.5)
+
+  dim = int(phi_hat.shape[-1])
+  if dim >= 8:
+    foot_timeconst_s = torch.clamp(
+      phi_hat[..., 3:7] * ESTIMATOR_TC_SCALE, min=0.005, max=0.15
+    )
+    timeconst_s = foot_timeconst_s.mean(dim=-1)
+    dampratio = torch.clamp(phi_hat[..., 7], min=0.2, max=2.5)
+  else:
+    timeconst_s = torch.clamp(phi_hat[..., 3] * ESTIMATOR_TC_SCALE, min=0.005, max=0.15)
+    foot_timeconst_s = timeconst_s.unsqueeze(-1).expand(*timeconst_s.shape, 4).clone()
+    dampratio = torch.clamp(phi_hat[..., 4], min=0.2, max=2.5)
   return {
     "normal_b": normal_b,
     "slope_deg": slope_deg,
+    "foot_timeconst_s": foot_timeconst_s,
     "timeconst_s": timeconst_s,
     "dampratio": dampratio,
   }
@@ -71,17 +88,67 @@ def adapt_legacy_actor_state_dict(
   actor: nn.Module,
   loaded_actor_sd: dict[str, torch.Tensor],
 ) -> tuple[dict[str, torch.Tensor], bool]:
-  """Adapt a legacy 256-dim ``RNNModel`` state dict to ``EstimatorRNNModel``.
+  """Adapt legacy checkpoints into ``EstimatorRNNModel`` with exact zero-shock
+  iteration-0 output parity:
+
+    * Legacy 256-dim ``RNNModel`` -> 8D ``EstimatorRNNModel`` (zero-init feedback cols).
+    * Legacy 5D ``EstimatorRNNModel`` -> 8D per-foot ``EstimatorRNNModel``
+      (copies ``n_b`` and ``d_r`` verbatim, replicates learned ``t_c`` row to
+      all 4 feet, and splits ``mlp.0`` ``t_c`` column into 4 quarters of ``0.25``
+      so ``sum_i (0.25 * W_tc * tc_i) == W_tc * tc_mean`` identically at iter 0).
 
   Returns ``(adapted_state_dict, was_adapted)``.
-  If shapes and keys already match, returns ``(loaded_actor_sd, False)``.
   """
   target_sd = actor.state_dict()
   adapted = dict(loaded_actor_sd)
   was_adapted = False
 
-  # 1. Expand mlp.0.weight from (H, 256) -> (H, 256 + estimator_dim) with zero-init
-  #    on the new columns so iteration-0 policy output matches pretrained weights exactly.
+  # Identify the final linear layer in the estimator head (e.g. "estimator.2.weight").
+  est_weight_keys = sorted(
+    [k for k in target_sd if k.startswith("estimator.") and k.endswith(".weight")],
+    key=lambda s: int(s.split(".")[1]),
+  )
+  last_est_w_key = est_weight_keys[-1] if est_weight_keys else None
+  last_est_b_key = (
+    last_est_w_key.replace(".weight", ".bias") if last_est_w_key is not None else None
+  )
+
+  # Check whether source is a legacy 5D estimator upgrading to 8D per-foot estimator.
+  is_5d_to_8d = (
+    last_est_w_key is not None
+    and last_est_w_key in adapted
+    and adapted[last_est_w_key].ndim == 2
+    and target_sd[last_est_w_key].ndim == 2
+    and int(adapted[last_est_w_key].shape[0]) == LEGACY_ESTIMATOR_DIM
+    and int(target_sd[last_est_w_key].shape[0]) == ESTIMATOR_DIM
+    and int(adapted[last_est_w_key].shape[1]) == int(target_sd[last_est_w_key].shape[1])
+  )
+
+  # 1. Adapt estimator head final layer (5 -> 8) when upgrading from 5D estimator.
+  if is_5d_to_8d and last_est_w_key is not None:
+    src_ew = adapted[last_est_w_key]
+    dst_ew = target_sd[last_est_w_key]
+    new_ew = torch.zeros_like(dst_ew)
+    src_ew_cast = src_ew.to(device=dst_ew.device, dtype=dst_ew.dtype)
+    new_ew[0:3, :] = src_ew_cast[0:3, :]
+    new_ew[3:7, :] = src_ew_cast[3:4, :].expand(4, -1)
+    new_ew[7, :] = src_ew_cast[4, :]
+    adapted[last_est_w_key] = new_ew
+    was_adapted = True
+
+    if last_est_b_key is not None and last_est_b_key in adapted and last_est_b_key in target_sd:
+      src_eb = adapted[last_est_b_key]
+      dst_eb = target_sd[last_est_b_key]
+      new_eb = torch.zeros_like(dst_eb)
+      src_eb_cast = src_eb.to(device=dst_eb.device, dtype=dst_eb.dtype)
+      new_eb[0:3] = src_eb_cast[0:3]
+      new_eb[3:7] = src_eb_cast[3:4].expand(4)
+      new_eb[7] = src_eb_cast[4]
+      adapted[last_est_b_key] = new_eb
+
+  # 2. Adapt mlp.0.weight:
+  #    * 5D -> 8D: (H, rnn_h + 5) -> (H, rnn_h + 8) with 0.25 split on the 4 tc cols
+  #    * Legacy 0D -> 8D: (H, rnn_h) -> (H, rnn_h + 8) with zero-init feedback cols
   w_key = "mlp.0.weight"
   if w_key in adapted and w_key in target_sd:
     src_w = adapted[w_key]
@@ -92,12 +159,26 @@ def adapt_legacy_actor_state_dict(
       and src_w.shape[0] == dst_w.shape[0]
       and src_w.shape[1] < dst_w.shape[1]
     ):
+      src_w_cast = src_w.to(device=dst_w.device, dtype=dst_w.dtype)
       new_w = torch.zeros_like(dst_w)
-      new_w[:, : src_w.shape[1]] = src_w.to(device=dst_w.device, dtype=dst_w.dtype)
+      rnn_h = int(getattr(actor, "rnn_hidden_dim", src_w.shape[1]))
+      if (
+        is_5d_to_8d
+        and src_w.shape[1] == rnn_h + LEGACY_ESTIMATOR_DIM
+        and dst_w.shape[1] == rnn_h + ESTIMATOR_DIM
+      ):
+        new_w[:, :rnn_h] = src_w_cast[:, :rnn_h]
+        new_w[:, rnn_h : rnn_h + 3] = src_w_cast[:, rnn_h : rnn_h + 3]
+        new_w[:, rnn_h + 3 : rnn_h + 7] = 0.25 * src_w_cast[:, rnn_h + 3 : rnn_h + 4].expand(
+          -1, 4
+        )
+        new_w[:, rnn_h + 7] = src_w_cast[:, rnn_h + 4]
+      else:
+        new_w[:, : src_w.shape[1]] = src_w_cast
       adapted[w_key] = new_w
       was_adapted = True
 
-  # 2. Populate any newly added estimator head parameters from current initialization.
+  # 3. Populate any newly added estimator head parameters from current initialization.
   for key, val in target_sd.items():
     if key.startswith("estimator.") and key not in adapted:
       adapted[key] = val.clone()
@@ -108,9 +189,9 @@ def adapt_legacy_actor_state_dict(
 
 def auto_match_actor_cfg_to_checkpoint(agent_cfg: Any, ckpt_path: str | Any) -> Any:
   """Inspect a checkpoint's ``actor_state_dict`` and align ``agent_cfg.actor``
-  (and ``agent_cfg.algorithm``) automatically so evaluating either a legacy v13
-  256-dim ``RNNModel`` or a v14 ``EstimatorRNNModel`` checkpoint never fails
-  due to ``--task`` mismatch.
+  (and ``agent_cfg.algorithm``) automatically so evaluating ANY checkpoint
+  (v13 256-dim ``RNNModel``, v14 5D ``EstimatorRNNModel``, or v14 8D per-foot
+  ``EstimatorRNNModel``) never fails due to ``--task`` or dim mismatch.
   """
   from contact_rl.tasks.contact.config.go2.rl_cfg import (
     RslRlEstimatorPpoAlgorithmCfg,
@@ -124,24 +205,39 @@ def auto_match_actor_cfg_to_checkpoint(agent_cfg: Any, ckpt_path: str | Any) -> 
   if not actor_sd:
     return agent_cfg
 
-  has_est = any(k.startswith("estimator.") for k in actor_sd)
+  est_w_keys = sorted(
+    [k for k in actor_sd if k.startswith("estimator.") and k.endswith(".weight")],
+    key=lambda s: int(s.split(".")[1]),
+  )
+  has_est = len(est_w_keys) > 0
   w0 = actor_sd.get("mlp.0.weight")
   rnn_h = int(getattr(agent_cfg.actor, "rnn_hidden_dim", 256))
   inject = bool(w0 is not None and w0.ndim == 2 and w0.shape[1] > rnn_h)
 
-  if has_est and not isinstance(agent_cfg.actor, RslRlEstimatorRnnModelCfg):
-    agent_cfg.actor = RslRlEstimatorRnnModelCfg(
-      hidden_dims=agent_cfg.actor.hidden_dims,
-      activation=agent_cfg.actor.activation,
-      obs_normalization=agent_cfg.actor.obs_normalization,
-      distribution_cfg=agent_cfg.actor.distribution_cfg,
-      rnn_type=getattr(agent_cfg.actor, "rnn_type", "gru"),
-      rnn_hidden_dim=rnn_h,
-      rnn_num_layers=getattr(agent_cfg.actor, "rnn_num_layers", 1),
-      estimator_dim=ESTIMATOR_DIM,
-      estimator_hidden_dims=(64,),
-      inject_estimate_into_actor=inject,
-    )
+  if has_est:
+    ckpt_est_dim = int(actor_sd[est_w_keys[-1]].shape[0])
+    ckpt_hidden_dims = tuple(int(actor_sd[k].shape[0]) for k in est_w_keys[:-1])
+    cur_est_dim = int(getattr(agent_cfg.actor, "estimator_dim", -1))
+    cur_inject = bool(getattr(agent_cfg.actor, "inject_estimate_into_actor", False))
+    cur_hidden = tuple(getattr(agent_cfg.actor, "estimator_hidden_dims", ()))
+    if (
+      not isinstance(agent_cfg.actor, RslRlEstimatorRnnModelCfg)
+      or cur_est_dim != ckpt_est_dim
+      or cur_inject != inject
+      or cur_hidden != ckpt_hidden_dims
+    ):
+      agent_cfg.actor = RslRlEstimatorRnnModelCfg(
+        hidden_dims=agent_cfg.actor.hidden_dims,
+        activation=agent_cfg.actor.activation,
+        obs_normalization=agent_cfg.actor.obs_normalization,
+        distribution_cfg=agent_cfg.actor.distribution_cfg,
+        rnn_type=getattr(agent_cfg.actor, "rnn_type", "gru"),
+        rnn_hidden_dim=rnn_h,
+        rnn_num_layers=getattr(agent_cfg.actor, "rnn_num_layers", 1),
+        estimator_dim=ckpt_est_dim,
+        estimator_hidden_dims=ckpt_hidden_dims or (64,),
+        inject_estimate_into_actor=inject,
+      )
     if not isinstance(agent_cfg.algorithm, RslRlEstimatorPpoAlgorithmCfg):
       agent_cfg.algorithm = RslRlEstimatorPpoAlgorithmCfg(
         value_loss_coef=agent_cfg.algorithm.value_loss_coef,
@@ -249,6 +345,8 @@ class EstimatorRNNModel(RNNModel):
     )
     self.last_phi_hat: torch.Tensor | None = None
     self.last_gru_latent: torch.Tensor | None = None
+    self.override_phi_hat: torch.Tensor | None = None
+    self.override_phi_mask: torch.Tensor | None = None
 
   def _get_latent_dim(self) -> int:
     """Return input dimension to the action MLP head."""
@@ -280,9 +378,17 @@ class EstimatorRNNModel(RNNModel):
     self.last_phi_hat = phi_hat
 
     if self.inject_estimate_into_actor:
+      # Optional diagnostic override (e.g. --oracle-estimator in eval scripts)
+      if self.override_phi_hat is not None:
+        if self.override_phi_mask is not None:
+          phi_in = torch.where(self.override_phi_mask, self.override_phi_hat, phi_hat)
+        else:
+          phi_in = self.override_phi_hat
+      else:
+        phi_in = phi_hat
       # Stop PPO surrogate gradients at phi_hat so the estimator stays strictly
-      # calibrated to physical (n_x, n_y, n_z, t_c/0.08, d_r) units.
-      return torch.cat([gru_latent, phi_hat.detach()], dim=-1)
+      # calibrated to physical terrain & per-foot compliance units.
+      return torch.cat([gru_latent, phi_in.detach()], dim=-1)
     return gru_latent
 
   @torch.no_grad()
@@ -403,21 +509,36 @@ class _OnnxEstimatorGRUModel(nn.Module):
 
 
 class EstimatorPPO(PPO):
-  """PPO with concurrent supervised terrain & compliance estimation loss ``L_est``."""
+  """PPO with concurrent supervised terrain & per-foot compliance loss ``L_est``."""
 
   def __init__(
     self,
     *args: Any,
     estimator_loss_coef: float = 0.75,
+    estimator_tc_loss_weight: float = 2.0,
     estimator_target_group: str = "estimator_target",
     **kwargs: Any,
   ) -> None:
     super().__init__(*args, **kwargs)
     self.estimator_loss_coef = float(estimator_loss_coef)
+    self.estimator_tc_loss_weight = float(estimator_tc_loss_weight)
     self.estimator_target_group = str(estimator_target_group)
 
+  def _estimator_dim_weights(
+    self, dim: int, device: torch.device, dtype: torch.dtype
+  ) -> torch.Tensor:
+    """Per-dimension weights for ``L_est``, giving compliance ``t_c`` exactly
+    ``estimator_tc_loss_weight`` (default 2.0x) relative weight over slope/damping
+    while normalizing mean weight to 1.0 so ``estimator_loss_coef`` scale stays fixed."""
+    w = torch.ones(dim, device=device, dtype=dtype)
+    if dim >= 8:
+      w[3:7] = self.estimator_tc_loss_weight
+    elif dim >= 4:
+      w[3] = self.estimator_tc_loss_weight
+    return w / torch.clamp(w.mean(), min=1e-6)
+
   def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
-    """Load models with automatic legacy 256->261 actor state-dict adaptation."""
+    """Load models with automatic legacy (0D or 5D -> 8D) actor state-dict adaptation."""
     if load_cfg is None:
       load_cfg = {
         "actor": True,
@@ -433,8 +554,9 @@ class EstimatorPPO(PPO):
       )
       if was_adapted:
         print(
-          "[INFO] Adapted legacy 256-dim Actor checkpoint into EstimatorRNNModel "
-          "(zero-initialized feedback columns + fresh online estimator head).",
+          "[INFO] Adapted legacy Actor checkpoint into EstimatorRNNModel "
+          f"(estimator_dim={getattr(self.actor, 'estimator_dim', ESTIMATOR_DIM)}) "
+          "with zero-shock iteration-0 output parity.",
           flush=True,
         )
         loaded_dict = {**loaded_dict, "actor_state_dict": adapted_sd}
@@ -576,7 +698,10 @@ class EstimatorPPO(PPO):
         # Align shapes if augmented or single-step squeezed
         if phi_hat.shape != phi_true.shape:
           phi_hat = phi_hat.reshape_as(phi_true)
-        est_loss = F.mse_loss(phi_hat, phi_true.detach())
+        dim_w = self._estimator_dim_weights(
+          int(phi_hat.shape[-1]), phi_hat.device, phi_hat.dtype
+        )
+        est_loss = ((phi_hat - phi_true.detach()).pow(2) * dim_w).mean()
         loss = loss + self.estimator_loss_coef * est_loss
 
         with torch.no_grad():
@@ -588,7 +713,9 @@ class EstimatorPPO(PPO):
           tc_rmse_ms = (
             1000.0
             * torch.sqrt(
-              F.mse_loss(pred_phys["timeconst_s"], true_phys["timeconst_s"])
+              F.mse_loss(
+                pred_phys["foot_timeconst_s"], true_phys["foot_timeconst_s"]
+              )
             ).item()
           )
           mean_estimator_loss += float(est_loss.item())

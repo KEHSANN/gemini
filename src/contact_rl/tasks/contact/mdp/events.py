@@ -180,6 +180,8 @@ def randomize_ground_compliance(
   soft_width_range: tuple[float, float] = (0.035, 0.055),
   scale_by_terrain_level: bool = True,
   min_level_scale: float = 0.35,
+  undulating_soft_prob: float | None = None,
+  undulating_min_level_scale: float | None = None,
   command_name: str = "contact",
 ) -> None:
   """Randomize MuJoCo foot-ground contact impedance (``geom_solref`` and
@@ -204,7 +206,29 @@ def randomize_ground_compliance(
 
   n = len(env_ids)
   dev = env.device
-  is_soft = torch.rand(n, device=dev) < soft_prob
+
+  # Check whether any of these envs sit on undulating sinusoidal patches (ptype == 1)
+  # so we can boost soft-ground sampling & minimum compliance depth on waves.
+  term: ContactGoalCommand | None = None
+  is_undul = torch.zeros(n, device=dev, dtype=torch.bool)
+  if hasattr(env, "command_manager") and command_name in getattr(
+    env.command_manager, "active_terms", ()
+  ):
+    cand = env.command_manager.get_term(command_name)
+    if isinstance(cand, ContactGoalCommand):
+      term = cand
+      if hasattr(term, "env_patch_type"):
+        is_undul = term.env_patch_type[env_ids.to(dtype=torch.long)] == 1
+
+  if undulating_soft_prob is not None:
+    eff_soft_prob = torch.where(
+      is_undul,
+      torch.full((n,), float(undulating_soft_prob), device=dev),
+      torch.full((n,), float(soft_prob), device=dev),
+    )
+    is_soft = torch.rand(n, device=dev) < eff_soft_prob
+  else:
+    is_soft = torch.rand(n, device=dev) < soft_prob
 
   def _u(lo_hi: tuple[float, float]) -> torch.Tensor:
     lo, hi = lo_hi
@@ -228,7 +252,15 @@ def randomize_ground_compliance(
   ):
     denom = float(max(terrain.max_terrain_level - 1, 1))
     lvl_frac = torch.clamp(terrain.terrain_levels[env_ids].float() / denom, 0.0, 1.0)
-    alpha = min_level_scale + (1.0 - min_level_scale) * lvl_frac
+    if undulating_min_level_scale is not None:
+      min_s = torch.where(
+        is_undul,
+        torch.full((n,), float(undulating_min_level_scale), device=dev),
+        torch.full((n,), float(min_level_scale), device=dev),
+      )
+    else:
+      min_s = min_level_scale
+    alpha = min_s + (1.0 - min_s) * lvl_frac
     tc_soft = tc_hard + alpha * (tc_soft - tc_hard)
     dm_soft = dm_hard - alpha * (dm_hard - dm_soft)
     w_soft = w_hard + alpha * (w_soft - w_hard)
@@ -245,16 +277,14 @@ def randomize_ground_compliance(
   env.sim.model.geom_solimp[env_grid, geom_grid, 1] = 0.95
   env.sim.model.geom_solimp[env_grid, geom_grid, 2] = width.unsqueeze(-1).expand(-1, len(geom_indices))
 
-  if hasattr(env, "command_manager") and command_name in getattr(env.command_manager, "active_terms", ()):
-    term = env.command_manager.get_term(command_name)
-    if isinstance(term, ContactGoalCommand):
-      term.ground_compliance[env_ids, 0] = tc
-      term.ground_compliance[env_ids, 1] = dmin
-      if hasattr(term, "ground_dampratio"):
-        term.ground_dampratio[env_ids] = dratio
-      if hasattr(term, "foot_compliance"):
-        fc = torch.stack([tc, dratio, dmin, width], dim=-1).unsqueeze(1).expand(-1, 4, -1)
-        term.foot_compliance[env_ids] = fc
+  if term is not None:
+    term.ground_compliance[env_ids, 0] = tc
+    term.ground_compliance[env_ids, 1] = dmin
+    if hasattr(term, "ground_dampratio"):
+      term.ground_dampratio[env_ids] = dratio
+    if hasattr(term, "foot_compliance"):
+      fc = torch.stack([tc, dratio, dmin, width], dim=-1).unsqueeze(1).expand(-1, 4, -1)
+      term.foot_compliance[env_ids] = fc
 
 
 @requires_model_fields("geom_solref", "geom_solimp")

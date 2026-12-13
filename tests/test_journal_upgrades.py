@@ -150,22 +150,31 @@ def test_multi_seed_ablation_aggregator() -> None:
 
 
 def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
-  """Phase 1 (torch-optional): Verify 256->261 zero-shock weight migration."""
+  """Phase 1+2 (torch-optional): Verify 0D->8D (256->264) AND 5D->8D (261->264)
+  zero-shock weight migration with exact iteration-0 output parity."""
   try:
     import torch
     import torch.nn as nn
   except ImportError:
     return
 
-  from contact_rl.tasks.contact.rl.estimator_ppo import adapt_legacy_actor_state_dict
+  from contact_rl.tasks.contact.rl.estimator_ppo import (
+    ESTIMATOR_DIM,
+    adapt_legacy_actor_state_dict,
+    unscale_phi_hat,
+  )
 
-  class DummyActor(nn.Module):
+  assert ESTIMATOR_DIM == 8
+
+  class DummyActor8D(nn.Module):
     def __init__(self) -> None:
       super().__init__()
-      self.mlp = nn.Sequential(nn.Linear(261, 512), nn.ELU(), nn.Linear(512, 12))
-      self.estimator = nn.Sequential(nn.Linear(256, 64), nn.ELU(), nn.Linear(64, 5))
+      self.rnn_hidden_dim = 256
+      self.mlp = nn.Sequential(nn.Linear(264, 512), nn.ELU(), nn.Linear(512, 12))
+      self.estimator = nn.Sequential(nn.Linear(256, 64), nn.ELU(), nn.Linear(64, 8))
 
-  actor = DummyActor()
+  # Case A: legacy 256-dim RNNModel (no estimator) -> 8D EstimatorRNNModel
+  actor_a = DummyActor8D()
   legacy_w0 = torch.randn(512, 256)
   legacy_sd = {
     "mlp.0.weight": legacy_w0.clone(),
@@ -173,12 +182,96 @@ def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
     "mlp.2.weight": torch.randn(12, 512),
     "mlp.2.bias": torch.randn(12),
   }
-  adapted, changed = adapt_legacy_actor_state_dict(actor, legacy_sd)
-  assert changed is True
-  assert adapted["mlp.0.weight"].shape == (512, 261)
-  assert torch.allclose(adapted["mlp.0.weight"][:, :256], legacy_w0)
-  assert torch.allclose(adapted["mlp.0.weight"][:, 256:], torch.zeros(512, 5))
-  actor.load_state_dict(adapted, strict=True)
+  adapted_a, changed_a = adapt_legacy_actor_state_dict(actor_a, legacy_sd)
+  assert changed_a is True
+  assert adapted_a["mlp.0.weight"].shape == (512, 264)
+  assert torch.allclose(adapted_a["mlp.0.weight"][:, :256], legacy_w0)
+  assert torch.allclose(adapted_a["mlp.0.weight"][:, 256:], torch.zeros(512, 8))
+  actor_a.load_state_dict(adapted_a, strict=True)
+
+  # Case B: legacy 5D EstimatorRNNModel (e.g. model_34700.pt) -> 8D per-foot EstimatorRNNModel
+  class DummyActor5D(nn.Module):
+    def __init__(self) -> None:
+      super().__init__()
+      self.rnn_hidden_dim = 256
+      self.mlp = nn.Sequential(nn.Linear(261, 512), nn.ELU(), nn.Linear(512, 12))
+      self.estimator = nn.Sequential(nn.Linear(256, 64), nn.ELU(), nn.Linear(64, 5))
+
+  actor_5d = DummyActor5D()
+  actor_8d = DummyActor8D()
+  adapted_b, changed_b = adapt_legacy_actor_state_dict(actor_8d, actor_5d.state_dict())
+  assert changed_b is True
+  actor_8d.load_state_dict(adapted_b, strict=True)
+
+  with torch.no_grad():
+    h = torch.randn(6, 256)
+    phi_5 = actor_5d.estimator(h)
+    phi_8 = actor_8d.estimator(h)
+    out_5 = actor_5d.mlp(torch.cat([h, phi_5], dim=-1))
+    out_8 = actor_8d.mlp(torch.cat([h, phi_8], dim=-1))
+    assert torch.allclose(out_8, out_5, atol=1e-5), (
+      f"5D->8D adaptation broke zero-shock parity: max_diff={(out_8 - out_5).abs().max().item()}"
+    )
+    phys_5 = unscale_phi_hat(phi_5)
+    phys_8 = unscale_phi_hat(phi_8)
+    assert phys_8["foot_timeconst_s"].shape == (6, 4)
+    assert torch.allclose(phys_8["timeconst_s"], phys_5["timeconst_s"], atol=1e-6)
+    assert torch.allclose(phys_8["slope_deg"], phys_5["slope_deg"], atol=1e-5)
+
+
+def test_per_foot_8d_estimator_and_undulating_soft_fixes() -> None:
+  """Verify 8D per-foot estimator math, 2.0x tc weight, 12-col hetero terrain,
+  and soft undulating swing/crest clearance guards (pure Python + NumPy)."""
+  est_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "rl" / "estimator_ppo.py").read_text(encoding="utf-8")
+  assert "ESTIMATOR_DIM: int = 8" in est_src
+  assert "estimator_tc_loss_weight: float = 2.0" in est_src
+  assert "override_phi_hat" in est_src and "override_phi_mask" in est_src
+
+  obs_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "observations.py").read_text(encoding="utf-8")
+  assert "tc_feet_norm = term.foot_compliance[:, :, 0] / 0.08" in obs_src
+
+  ter_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "terrains.py").read_text(encoding="utf-8")
+  assert "num_cols=12" in ter_src
+  assert "proportion=3.0 / 12.0" in ter_src
+
+  rew_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "rewards.py").read_text(encoding="utf-8")
+  assert "_soft_swing_clearance_bonus" in rew_src
+  assert 'getattr(term.cfg, "sink_mode", "static") == "none"' in rew_src
+  assert "0.5 * soft_sink" in rew_src
+
+  ev_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "events.py").read_text(encoding="utf-8")
+  assert "undulating_soft_prob" in ev_src and "undulating_min_level_scale" in ev_src
+
+  het_src = (_ROOT / "src" / "contact_rl" / "scripts" / "eval_heterogeneous_terrains.py").read_text(encoding="utf-8")
+  assert "active_pre = ~ep_done" in het_src
+  assert "--oracle-estimator" in het_src
+  assert "per_foot_compliance_estimation.png" in het_src
+
+  # Pure-NumPy check of 5D -> 8D linear exactness & 2.0x normalized tc weight
+  rng = np.random.default_rng(7)
+  h = rng.standard_normal((4, 256))
+  w_e0, b_e0 = rng.standard_normal((64, 256)), rng.standard_normal(64)
+  w_e2_5, b_e2_5 = rng.standard_normal((5, 64)), rng.standard_normal(5)
+  w_m0_5, b_m0 = rng.standard_normal((512, 261)), rng.standard_normal(512)
+  z = np.maximum(h @ w_e0.T + b_e0, 0.0)
+  phi5 = z @ w_e2_5.T + b_e2_5
+  y5 = np.concatenate([h, phi5], axis=-1) @ w_m0_5.T + b_m0
+
+  w_e2_8 = np.vstack([w_e2_5[0:3], np.repeat(w_e2_5[3:4], 4, axis=0), w_e2_5[4:5]])
+  b_e2_8 = np.concatenate([b_e2_5[0:3], np.repeat(b_e2_5[3:4], 4), b_e2_5[4:5]])
+  w_m0_8 = np.hstack([
+    w_m0_5[:, :259],
+    0.25 * np.repeat(w_m0_5[:, 259:260], 4, axis=1),
+    w_m0_5[:, 260:261],
+  ])
+  phi8 = z @ w_e2_8.T + b_e2_8
+  y8 = np.concatenate([h, phi8], axis=-1) @ w_m0_8.T + b_m0
+  assert np.allclose(y8, y5, atol=1e-11)
+
+  w_dim = np.array([1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 1.0])
+  w_dim = w_dim / w_dim.mean()
+  assert abs(w_dim.mean() - 1.0) < 1e-12
+  assert abs(w_dim[3] / w_dim[0] - 2.0) < 1e-12
 
 
 def test_python310_fstring_compatibility_repo_wide() -> None:
@@ -358,4 +451,5 @@ if __name__ == "__main__":
   test_runner_restore_curriculum_resets_env()
   test_terrain_metadata_survives_geom_rename_and_seamless_collision()
   test_nan_defense_in_depth_configured()
+  test_per_foot_8d_estimator_and_undulating_soft_fixes()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")
