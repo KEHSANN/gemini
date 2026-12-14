@@ -160,6 +160,7 @@ def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
 
   from contact_rl.tasks.contact.rl.estimator_ppo import (
     ESTIMATOR_DIM,
+    _optimizer_state_dict_matches,
     adapt_legacy_actor_state_dict,
     unscale_phi_hat,
   )
@@ -218,6 +219,27 @@ def test_legacy_actor_state_dict_adaptation_if_torch_installed() -> None:
     assert torch.allclose(phys_8["timeconst_s"], phys_5["timeconst_s"], atol=1e-6)
     assert torch.allclose(phys_8["slope_deg"], phys_5["slope_deg"], atol=1e-5)
 
+  # Regression check for 5D -> 8D Adam optimizer state mismatch (261 vs 264):
+  # PyTorch Adam.load_state_dict() only checks parameter counts, not shapes!
+  opt_5d = torch.optim.Adam(actor_5d.parameters(), lr=1e-3)
+  h_tr = torch.randn(4, 256)
+  p5 = actor_5d.estimator(h_tr)
+  loss_5 = actor_5d.mlp(torch.cat([h_tr, p5.detach()], dim=-1)).pow(2).mean() + p5.pow(2).mean()
+  opt_5d.zero_grad()
+  loss_5.backward()
+  opt_5d.step()  # populates exp_avg/exp_avg_sq of shapes (512, 261) and (5, 64)
+
+  opt_8d = torch.optim.Adam(actor_8d.parameters(), lr=1e-3)
+  assert _optimizer_state_dict_matches(opt_8d, opt_5d.state_dict()) is False
+
+  # Running a fresh 8D optimizer step after skipping incompatible 5D state succeeds cleanly:
+  p8 = actor_8d.estimator(h_tr)
+  loss_8 = actor_8d.mlp(torch.cat([h_tr, p8.detach()], dim=-1)).pow(2).mean() + p8.pow(2).mean()
+  opt_8d.zero_grad()
+  loss_8.backward()
+  opt_8d.step()
+  assert _optimizer_state_dict_matches(opt_8d, opt_8d.state_dict()) is True
+
 
 def test_per_foot_8d_estimator_and_undulating_soft_fixes() -> None:
   """Verify 8D per-foot estimator math, 2.0x tc weight, 12-col hetero terrain,
@@ -226,6 +248,12 @@ def test_per_foot_8d_estimator_and_undulating_soft_fixes() -> None:
   assert "ESTIMATOR_DIM: int = 8" in est_src
   assert "estimator_tc_loss_weight: float = 2.0" in est_src
   assert "override_phi_hat" in est_src and "override_phi_mask" in est_src
+  assert "_optimizer_state_dict_matches" in est_src
+  assert 'eff_load_cfg["optimizer"] = False' in est_src
+  assert "self.optimizer.state.clear()" in est_src
+
+  runner_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "runner.py").read_text(encoding="utf-8")
+  assert "_last_load_adapted" in runner_src and "_last_load_optimizer_reset" in runner_src
 
   obs_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "observations.py").read_text(encoding="utf-8")
   assert "tc_feet_norm = term.foot_compliance[:, :, 0] / 0.08" in obs_src

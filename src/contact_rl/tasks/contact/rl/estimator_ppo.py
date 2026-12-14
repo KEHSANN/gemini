@@ -84,6 +84,57 @@ def unscale_phi_hat(phi_hat: torch.Tensor) -> dict[str, torch.Tensor]:
   }
 
 
+def _optimizer_state_dict_matches(
+  optimizer: torch.optim.Optimizer,
+  opt_sd: dict[str, Any] | None,
+) -> bool:
+  """Verify that every saved optimizer state buffer (e.g. Adam ``exp_avg`` and
+  ``exp_avg_sq``) has the exact tensor shape of its live parameter.
+
+  PyTorch's ``Optimizer.load_state_dict()`` only validates parameter *counts*,
+  not tensor *shapes* — so upgrading 5D -> 8D (same param count, shapes
+  ``(512, 261) -> (512, 264)`` and ``(5, 64) -> (8, 64)``) would otherwise load
+  silently and crash inside ``optimizer.step()`` on iteration 1!
+  """
+  if not isinstance(opt_sd, dict):
+    return False
+  saved_groups = opt_sd.get("param_groups")
+  saved_state = opt_sd.get("state")
+  if not isinstance(saved_groups, list) or not isinstance(saved_state, dict):
+    return False
+  live_groups = optimizer.param_groups
+  if len(saved_groups) != len(live_groups):
+    return False
+
+  for live_g, saved_g in zip(live_groups, saved_groups):
+    live_params = live_g.get("params") or []
+    saved_ids = saved_g.get("params") or []
+    if len(live_params) != len(saved_ids):
+      return False
+    for param, pid in zip(live_params, saved_ids):
+      p_state = saved_state.get(pid)
+      if not isinstance(p_state, dict):
+        continue
+      for buf in p_state.values():
+        if isinstance(buf, torch.Tensor) and buf.ndim > 0:
+          if tuple(buf.shape) != tuple(param.shape):
+            return False
+  return True
+
+
+def _sorted_linear_weight_keys(sd: dict[str, torch.Tensor], prefix: str) -> list[str]:
+  """Return ``<prefix>...<idx>.weight`` keys sorted numerically by layer index."""
+  keys = [k for k in sd if k.startswith(prefix) and k.endswith(".weight")]
+
+  def _idx(k: str) -> tuple[int, str]:
+    for part in k[len(prefix) :].split("."):
+      if part.isdigit():
+        return (int(part), k)
+    return (999999, k)
+
+  return sorted(keys, key=_idx)
+
+
 def adapt_legacy_actor_state_dict(
   actor: nn.Module,
   loaded_actor_sd: dict[str, torch.Tensor],
@@ -104,10 +155,7 @@ def adapt_legacy_actor_state_dict(
   was_adapted = False
 
   # Identify the final linear layer in the estimator head (e.g. "estimator.2.weight").
-  est_weight_keys = sorted(
-    [k for k in target_sd if k.startswith("estimator.") and k.endswith(".weight")],
-    key=lambda s: int(s.split(".")[1]),
-  )
+  est_weight_keys = _sorted_linear_weight_keys(target_sd, "estimator.")
   last_est_w_key = est_weight_keys[-1] if est_weight_keys else None
   last_est_b_key = (
     last_est_w_key.replace(".weight", ".bias") if last_est_w_key is not None else None
@@ -146,10 +194,11 @@ def adapt_legacy_actor_state_dict(
       new_eb[7] = src_eb_cast[4]
       adapted[last_est_b_key] = new_eb
 
-  # 2. Adapt mlp.0.weight:
+  # 2. Adapt first MLP weight layer (e.g. "mlp.0.weight"):
   #    * 5D -> 8D: (H, rnn_h + 5) -> (H, rnn_h + 8) with 0.25 split on the 4 tc cols
   #    * Legacy 0D -> 8D: (H, rnn_h) -> (H, rnn_h + 8) with zero-init feedback cols
-  w_key = "mlp.0.weight"
+  mlp_w_keys = _sorted_linear_weight_keys(target_sd, "mlp.")
+  w_key = mlp_w_keys[0] if mlp_w_keys else "mlp.0.weight"
   if w_key in adapted and w_key in target_sd:
     src_w = adapted[w_key]
     dst_w = target_sd[w_key]
@@ -161,7 +210,7 @@ def adapt_legacy_actor_state_dict(
     ):
       src_w_cast = src_w.to(device=dst_w.device, dtype=dst_w.dtype)
       new_w = torch.zeros_like(dst_w)
-      rnn_h = int(getattr(actor, "rnn_hidden_dim", src_w.shape[1]))
+      rnn_h = int(getattr(actor, "rnn_hidden_dim", dst_w.shape[1] - ESTIMATOR_DIM))
       if (
         is_5d_to_8d
         and src_w.shape[1] == rnn_h + LEGACY_ESTIMATOR_DIM
@@ -205,12 +254,10 @@ def auto_match_actor_cfg_to_checkpoint(agent_cfg: Any, ckpt_path: str | Any) -> 
   if not actor_sd:
     return agent_cfg
 
-  est_w_keys = sorted(
-    [k for k in actor_sd if k.startswith("estimator.") and k.endswith(".weight")],
-    key=lambda s: int(s.split(".")[1]),
-  )
+  est_w_keys = _sorted_linear_weight_keys(actor_sd, "estimator.")
   has_est = len(est_w_keys) > 0
-  w0 = actor_sd.get("mlp.0.weight")
+  mlp_w_keys = _sorted_linear_weight_keys(actor_sd, "mlp.")
+  w0 = actor_sd.get(mlp_w_keys[0]) if mlp_w_keys else actor_sd.get("mlp.0.weight")
   rnn_h = int(getattr(agent_cfg.actor, "rnn_hidden_dim", 256))
   inject = bool(w0 is not None and w0.ndim == 2 and w0.shape[1] > rnn_h)
 
@@ -523,6 +570,8 @@ class EstimatorPPO(PPO):
     self.estimator_loss_coef = float(estimator_loss_coef)
     self.estimator_tc_loss_weight = float(estimator_tc_loss_weight)
     self.estimator_target_group = str(estimator_target_group)
+    self._last_load_adapted: bool = False
+    self._last_load_optimizer_reset: bool = False
 
   def _estimator_dim_weights(
     self, dim: int, device: torch.device, dtype: torch.dtype
@@ -538,17 +587,21 @@ class EstimatorPPO(PPO):
     return w / torch.clamp(w.mean(), min=1e-6)
 
   def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
-    """Load models with automatic legacy (0D or 5D -> 8D) actor state-dict adaptation."""
+    """Load models with automatic legacy (0D or 5D -> 8D) actor state-dict adaptation
+    and Adam optimizer state shape validation."""
     if load_cfg is None:
-      load_cfg = {
+      eff_load_cfg: dict[str, Any] = {
         "actor": True,
         "critic": True,
         "optimizer": True,
         "iteration": True,
         "rnd": True,
       }
+    else:
+      eff_load_cfg = dict(load_cfg)
 
-    if load_cfg.get("actor") and "actor_state_dict" in loaded_dict:
+    was_adapted = False
+    if eff_load_cfg.get("actor") and "actor_state_dict" in loaded_dict:
       adapted_sd, was_adapted = adapt_legacy_actor_state_dict(
         self.actor, loaded_dict["actor_state_dict"]
       )
@@ -561,7 +614,28 @@ class EstimatorPPO(PPO):
         )
         loaded_dict = {**loaded_dict, "actor_state_dict": adapted_sd}
 
-    return super().load(loaded_dict, load_cfg, strict)
+    # PyTorch's Adam.load_state_dict() only checks parameter counts, NOT tensor
+    # shapes! When upgrading 5D -> 8D, parameter count is identical while
+    # mlp.0.weight (261 -> 264) and estimator.2 (5 -> 8) changed shape, so loading
+    # the old optimizer state would silently attach mismatched moment buffers and
+    # crash inside optimizer.step() on iteration 1. Always verify shapes first!
+    opt_reset = False
+    if eff_load_cfg.get("optimizer"):
+      opt_sd = loaded_dict.get("optimizer_state_dict")
+      if was_adapted or not _optimizer_state_dict_matches(self.optimizer, opt_sd):
+        eff_load_cfg["optimizer"] = False
+        loaded_dict = {k: v for k, v in loaded_dict.items() if k != "optimizer_state_dict"}
+        self.optimizer.state.clear()
+        opt_reset = True
+        print(
+          "[INFO] Skipped incompatible saved Adam optimizer state after Actor "
+          "architecture adaptation (initialized fresh optimizer state).",
+          flush=True,
+        )
+
+    self._last_load_adapted = bool(was_adapted)
+    self._last_load_optimizer_reset = bool(opt_reset)
+    return super().load(loaded_dict, eff_load_cfg, strict)
 
   def update(self) -> dict[str, float]:
     """Run PPO mini-batch updates with auxiliary supervised MSE loss ``L_est``."""

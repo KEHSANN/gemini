@@ -187,10 +187,19 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
     raw = torch.load(str(path), map_location=loc, weights_only=False)
     try:
       self.load(str(path), load_cfg=None, strict=True, map_location=loc)
-      loaded_it = int(self.current_learning_iteration)
+      loaded_it = int(raw.get("iter", self.current_learning_iteration))
       self.current_learning_iteration = loaded_it + 1
       self._resume_source = path
       self._restore_curriculum_state(raw, loaded_it)
+      if getattr(self.alg, "_last_load_adapted", False) or getattr(
+        self.alg, "_last_load_optimizer_reset", False
+      ):
+        self._critic_warmup_remaining = max(CRITIC_WARMUP_ITERS // 2, 20)
+        print(
+          f"[INFO] Loaded adapted Actor + Critic weights with fresh optimizer; "
+          f"warming up Estimator head for {self._critic_warmup_remaining} iterations...",
+          flush=True,
+        )
       return loaded_it
     except (RuntimeError, ValueError) as err:
       # Try preserving BOTH Actor and Critic when only optimizer param groups changed
