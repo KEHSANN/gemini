@@ -357,6 +357,7 @@ class Sim2SimSpec:
   impratio: float = 1.0
   slope_deg: float = 20.0
   use_spring_tiles: bool = False
+  split_spring_tiles: bool = False
   tile_stiffness: float = 2200.0
   tile_damping: float = 85.0
   tile_mass: float = 0.35
@@ -455,6 +456,18 @@ SPRING_TILE_SPECS: tuple[Sim2SimSpec, ...] = (
     delay_ms=20.0,
     imu_gyro_noise=0.05,
     imu_grav_noise=0.02,
+  ),
+  Sim2SimSpec(
+    key="tile_04_split_stiffness_tiles",
+    title="Split-Stiffness Mechanical Tiles 0° (L:Rigid / R:Spring k=2200)",
+    solver="newton",
+    cone="elliptic",
+    sim_dt=0.005,
+    slope_deg=0.0,
+    use_spring_tiles=True,
+    split_spring_tiles=True,
+    solref=(0.018, 1.0),
+    solimp=(0.92, 0.96, 0.015),
   ),
 )
 
@@ -583,23 +596,30 @@ def build_cpu_mujoco_model(spec_cfg: Sim2SimSpec):
       for iy in range(ny_tiles):
         ux = u_start + ix * tile_sz
         uy = y_start + iy * tile_sz
+        is_rigid_lane = bool(spec_cfg.split_spring_tiles and uy >= 0.0)
         tb = frame.add_body(
           name=f"spring_tile_{ix}_{iy}",
           pos=(ux, uy, -tile_hz),
         )
         tb.mass = spec_cfg.tile_mass
         tb.inertia = (0.002, 0.002, 0.003)
-        j = tb.add_joint(
-          name=f"tile_jnt_{ix}_{iy}",
-          type=mujoco.mjtJoint.mjJNT_SLIDE,
-          axis=(0.0, 0.0, 1.0),
-          stiffness=spec_cfg.tile_stiffness,
-          damping=spec_cfg.tile_damping,
-          limited=True,
-          range=(-0.060, 0.005),
-        )
-        j.springref = 0.0
+        if not is_rigid_lane:
+          j = tb.add_joint(
+            name=f"tile_jnt_{ix}_{iy}",
+            type=mujoco.mjtJoint.mjJNT_SLIDE,
+            axis=(0.0, 0.0, 1.0),
+            stiffness=spec_cfg.tile_stiffness,
+            damping=spec_cfg.tile_damping,
+            limited=True,
+            range=(-0.060, 0.005),
+          )
+          j.springref = 0.0
         shade = 0.84 if (ix + iy) % 2 == 0 else 0.78
+        tile_rgba = (
+          (0.42 * shade / 0.84, 0.28 * shade / 0.84, 0.16 * shade / 0.84, 1.0)
+          if is_rigid_lane
+          else (shade, shade * 0.85, shade * 0.66, 1.0)
+        )
         tb.add_geom(
           name=f"tile_geom_{ix}_{iy}",
           type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -610,7 +630,7 @@ def build_cpu_mujoco_model(spec_cfg: Sim2SimSpec):
           friction=(0.85, 0.005, 0.0001),
           solref=spec_cfg.solref,
           solimp=(*spec_cfg.solimp, 0.5, 2.0),
-          rgba=(shade, shade * 0.85, shade * 0.66, 1.0),
+          rgba=tile_rgba,
         )
 
   model = mjspec.compile()
@@ -653,12 +673,15 @@ def run_cpu_episode(
   episode_s: float = 8.0,
   seed: int = 42,
   live_gait_schedule: list[tuple[float, str]] | None = None,
+  model: Any = None,
+  spawn_jitter: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   """Execute one standalone C-MuJoCo CPU rollout and return summary metrics + trace."""
   import mujoco
 
   rng = np.random.default_rng(seed)
-  model = build_cpu_mujoco_model(spec_cfg)
+  if model is None:
+    model = build_cpu_mujoco_model(spec_cfg)
   data = mujoco.MjData(model)
 
   # Resolve exact indices by name (safe with 360 extra spring-tile slide DOFs!)
@@ -692,12 +715,18 @@ def run_cpu_episode(
   def z_surf(xy: np.ndarray) -> np.ndarray:
     return xy[..., 0] * tan_s
 
-  # Spawn cleanly aligned with the slope normal
+  # Spawn cleanly aligned with the slope normal (with small jitter for multi-episode trials)
   mujoco.mj_resetData(model, data)
-  data.qpos[root_qadr : root_qadr + 3] = np.array([0.0, 0.0, 0.305 / max(nz, 0.75)], dtype=np.float64)
+  dx_init, dy_init = (0.0, 0.0)
+  dq_init = np.zeros(12, dtype=np.float64)
+  if spawn_jitter:
+    dx_init, dy_init = rng.uniform(-0.01, 0.01, size=2).tolist()
+    dq_init = rng.uniform(-0.02, 0.02, size=12)
+  z_init = float(z_surf(np.array([dx_init, dy_init], dtype=np.float64))) + 0.305 / max(nz, 0.75)
+  data.qpos[root_qadr : root_qadr + 3] = np.array([dx_init, dy_init, z_init], dtype=np.float64)
   data.qpos[root_qadr + 3 : root_qadr + 7] = quat_slope
-  data.qpos[jnt_qadr] = DEFAULT_Q
-  data.ctrl[:] = DEFAULT_Q
+  data.qpos[jnt_qadr] = DEFAULT_Q + dq_init
+  data.ctrl[:] = DEFAULT_Q + dq_init
   mujoco.mj_forward(model, data)
 
   planner = CpuGaitPlanner(gait_name=gait_name, stride=0.22, stance=0.20, switch_dt=0.35)
@@ -731,6 +760,8 @@ def run_cpu_episode(
   mech_energy_j = 0.0
   peak_tau = 0.0
   max_tile_sink_cm = 0.0
+  est_tc_left_samples: list[float] = []
+  est_tc_right_samples: list[float] = []
   trace: list[dict[str, Any]] = []
 
   tile_qadrs = np.array(
@@ -807,6 +838,16 @@ def run_cpu_episode(
     obs_in = _build_obs(sens_qpos, sens_qvel, sens_site_xpos)
 
     raw_action = policy.act(obs_in)
+    if t_now >= 0.5 and policy.last_phi_hat is not None:
+      phi = np.asarray(policy.last_phi_hat, dtype=np.float64).reshape(-1)
+      if phi.size >= 8:
+        tc_f_ms = np.clip(phi[3:7] * 80.0, 5.0, 150.0)
+        est_tc_left_samples.append(0.5 * float(tc_f_ms[0] + tc_f_ms[2]))
+        est_tc_right_samples.append(0.5 * float(tc_f_ms[1] + tc_f_ms[3]))
+      elif phi.size >= 5:
+        m_ms = float(np.clip(phi[3] * 80.0, 5.0, 150.0))
+        est_tc_left_samples.append(m_ms)
+        est_tc_right_samples.append(m_ms)
     last_action = raw_action.copy()
     q_target = DEFAULT_Q + ACTION_SCALE * raw_action
 
@@ -837,8 +878,11 @@ def run_cpu_episode(
     foot_w = data.site_xpos[foot_sids]
     goal_cur = np.column_stack([planner.foot_xy, z_surf(planner.foot_xy) + planner.foot_target_height])
     diff = goal_cur - foot_w
-    # Static physical allowance (2.8 cm on soft, 0 on rigid)
-    d_allow = 0.032 if (spec_cfg.use_spring_tiles or spec_cfg.solref[0] > 0.03) else 0.0
+    # Physical sink allowance (0 cm rigid, 3.2 cm spring/soft; split per-lane on split tiles)
+    if spec_cfg.split_spring_tiles:
+      d_allow: Any = np.array([0.0, 0.032, 0.0, 0.032], dtype=np.float64)
+    else:
+      d_allow = 0.032 if (spec_cfg.use_spring_tiles or spec_cfg.solref[0] > 0.03) else 0.0
     dz = np.where(diff[:, 2] > 0.0, np.maximum(diff[:, 2] - d_allow, 0.0), diff[:, 2])
     dist_3d = np.sqrt(diff[:, 0] ** 2 + diff[:, 1] ** 2 + dz ** 2)
 
@@ -875,6 +919,9 @@ def run_cpu_episode(
   denom = max(steps_alive, 1)
   dist_xy = float(np.linalg.norm(data.qpos[root_qadr : root_qadr + 2] - start_xy))
   cot = mech_energy_j / (robot_weight_n * max(dist_xy, 0.05))
+  est_left = float(np.mean(est_tc_left_samples)) if est_tc_left_samples else float("nan")
+  est_right = float(np.mean(est_tc_right_samples)) if est_tc_right_samples else float("nan")
+  est_diff = (est_right - est_left) if (math.isfinite(est_left) and math.isfinite(est_right)) else float("nan")
   summary = {
     "spec_key": spec_cfg.key,
     "spec_title": spec_cfg.title,
@@ -888,8 +935,72 @@ def run_cpu_episode(
     "peak_torque_nm": round(peak_tau, 2),
     "dist_walked_m": round(dist_xy, 2),
     "max_tile_sink_cm": round(max_tile_sink_cm, 2),
+    "est_tc_left_ms": round(est_left, 2) if math.isfinite(est_left) else float("nan"),
+    "est_tc_right_ms": round(est_right, 2) if math.isfinite(est_right) else float("nan"),
+    "est_tc_right_minus_left_ms": round(est_diff, 2) if math.isfinite(est_diff) else float("nan"),
   }
   return summary, trace
+
+
+def run_cpu_spec_multi_episode(
+  policy: StandaloneActorPolicy,
+  spec_cfg: Sim2SimSpec,
+  gait_name: str,
+  episode_s: float = 8.0,
+  num_episodes: int = 5,
+  base_seed: int = 42,
+  model: Any = None,
+) -> dict[str, Any]:
+  """Run ``num_episodes`` trials on a shared compiled C-MuJoCo ``MjModel`` and
+  aggregate survival fraction, tracking error (mean & std), and zero-shot
+  per-foot compliance estimates."""
+  n_ep = max(int(num_episodes), 1)
+  if model is None:
+    model = build_cpu_mujoco_model(spec_cfg)
+  ep_rows: list[dict[str, Any]] = []
+  for ep_i in range(n_ep):
+    row, _ = run_cpu_episode(
+      policy,
+      spec_cfg,
+      gait_name,
+      episode_s=episode_s,
+      seed=base_seed + ep_i,
+      model=model,
+      spawn_jitter=(ep_i > 0),
+    )
+    ep_rows.append(row)
+
+  def _nanmean(key: str) -> float:
+    vals = [float(r[key]) for r in ep_rows if math.isfinite(float(r[key]))]
+    return float(np.mean(vals)) if vals else float("nan")
+
+  surv_frac = float(np.mean([r["survived"] for r in ep_rows]))
+  trk_vals = [float(r["tracking_error_cm"]) for r in ep_rows]
+  trk_std = float(np.std(trk_vals, ddof=1)) if len(trk_vals) > 1 else 0.0
+  est_l = _nanmean("est_tc_left_ms")
+  est_r = _nanmean("est_tc_right_ms")
+  est_d = _nanmean("est_tc_right_minus_left_ms")
+
+  return {
+    "spec_key": spec_cfg.key,
+    "spec_title": spec_cfg.title,
+    "gait": gait_name,
+    "num_episodes": n_ep,
+    "survived": round(surv_frac, 4),
+    "survival_rate_pct": round(100.0 * surv_frac, 2),
+    "survival_time_s": round(float(np.mean([r["survival_time_s"] for r in ep_rows])), 2),
+    "tracking_error_cm": round(float(np.mean(trk_vals)), 2),
+    "tracking_error_std_cm": round(trk_std, 2),
+    "contact_location_error_cm": round(float(np.mean([r["contact_location_error_cm"] for r in ep_rows])), 2),
+    "hamming_error": round(float(np.mean([r["hamming_error"] for r in ep_rows])), 3),
+    "cot": round(float(np.mean([r["cot"] for r in ep_rows])), 3),
+    "peak_torque_nm": round(float(np.mean([r["peak_torque_nm"] for r in ep_rows])), 2),
+    "dist_walked_m": round(float(np.mean([r["dist_walked_m"] for r in ep_rows])), 2),
+    "max_tile_sink_cm": round(float(np.max([r["max_tile_sink_cm"] for r in ep_rows])), 2),
+    "est_tc_left_ms": round(est_l, 2) if math.isfinite(est_l) else float("nan"),
+    "est_tc_right_ms": round(est_r, 2) if math.isfinite(est_r) else float("nan"),
+    "est_tc_right_minus_left_ms": round(est_d, 2) if math.isfinite(est_d) else float("nan"),
+  }
 
 
 def render_sim2sim_plots(
@@ -981,22 +1092,28 @@ def run_sim2sim(args: argparse.Namespace) -> Path:
   out_dir.mkdir(parents=True, exist_ok=True)
   gaits = tuple(args.gaits) if args.gaits else GAITS
 
+  num_episodes = max(int(getattr(args, "num_episodes", 5)), 1)
   policy = StandaloneActorPolicy(src_path)
   print("=" * 84)
   print(f"[sim2sim] Loaded Actor ({policy.mode.upper()}): {src_path}")
   print(f"[sim2sim] Online Estimator Head : {policy.has_estimator} (inject={policy.inject_estimate})")
+  print(f"[sim2sim] Episodes / Condition  : {num_episodes}")
   print(f"[sim2sim] Output Directory      : {out_dir.resolve()}")
   print("=" * 84, flush=True)
 
   # Suite 5.1: Cross-solver, contact numerics, FIFO latency & IMU noise
   cross_rows: list[dict[str, Any]] = []
   for spec in CROSS_SOLVER_SPECS:
+    shared_model = build_cpu_mujoco_model(spec)
     for g in gaits:
-      row, _ = run_cpu_episode(policy, spec, g, episode_s=float(args.episode_s), seed=42)
+      row = run_cpu_spec_multi_episode(
+        policy, spec, g, episode_s=float(args.episode_s), num_episodes=num_episodes, model=shared_model
+      )
       cross_rows.append(row)
       print(
-        f"[5.1 {spec.key:22s} | {g:5s}] Surv={row['survived']*100:3d}%  "
-        f"Track={row['tracking_error_cm']:5.1f}cm  Ham={row['hamming_error']:4.2f}  CoT={row['cot']:5.3f}",
+        f"[5.1 {spec.key:22s} | {g:5s}] Surv={row['survival_rate_pct']:5.1f}%  "
+        f"Track={row['tracking_error_cm']:5.1f}±{row['tracking_error_std_cm']:4.1f}cm  "
+        f"Ham={row['hamming_error']:4.2f}  CoT={row['cot']:5.3f}",
         flush=True,
       )
   _write_csv(out_dir / "sim2sim_cross_solver.csv", cross_rows)
@@ -1004,12 +1121,20 @@ def run_sim2sim(args: argparse.Namespace) -> Path:
   # Suite 5.2: True Mechanical Compliant Spring-Damper Tiles (360 physical bodies!)
   tile_rows: list[dict[str, Any]] = []
   for spec in SPRING_TILE_SPECS:
+    shared_model = build_cpu_mujoco_model(spec)
     for g in gaits:
-      row, _ = run_cpu_episode(policy, spec, g, episode_s=float(args.episode_s), seed=42)
+      row = run_cpu_spec_multi_episode(
+        policy, spec, g, episode_s=float(args.episode_s), num_episodes=num_episodes, model=shared_model
+      )
       tile_rows.append(row)
+      est_info = (
+        f"  estL/R={row['est_tc_left_ms']:.1f}/{row['est_tc_right_ms']:.1f}ms (d={row['est_tc_right_minus_left_ms']:+.1f})"
+        if math.isfinite(row["est_tc_left_ms"])
+        else ""
+      )
       print(
-        f"[5.2 {spec.key:35s} | {g:5s}] Surv={row['survived']*100:3d}%  "
-        f"Track={row['tracking_error_cm']:5.1f}cm  TileSink={row['max_tile_sink_cm']:4.1f}cm",
+        f"[5.2 {spec.key:35s} | {g:5s}] Surv={row['survival_rate_pct']:5.1f}%  "
+        f"Track={row['tracking_error_cm']:5.1f}cm  TileSink={row['max_tile_sink_cm']:4.1f}cm{est_info}",
         flush=True,
       )
   _write_csv(out_dir / "sim2sim_spring_tiles.csv", tile_rows)
@@ -1025,11 +1150,14 @@ def run_sim2sim(args: argparse.Namespace) -> Path:
   )
   pert_rows: list[dict[str, Any]] = []
   for spec in pert_specs:
+    shared_model = build_cpu_mujoco_model(spec)
     for g in gaits:
-      row, _ = run_cpu_episode(policy, spec, g, episode_s=float(args.episode_s), seed=42)
+      row = run_cpu_spec_multi_episode(
+        policy, spec, g, episode_s=float(args.episode_s), num_episodes=num_episodes, model=shared_model
+      )
       pert_rows.append(row)
       print(
-        f"[5.3 {spec.key:14s} | {g:5s}] Surv={row['survived']*100:3d}%  "
+        f"[5.3 {spec.key:14s} | {g:5s}] Surv={row['survival_rate_pct']:5.1f}%  "
         f"Track={row['tracking_error_cm']:5.1f}cm  PeakTau={row['peak_torque_nm']:5.1f}Nm",
         flush=True,
       )
@@ -1062,6 +1190,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
   p.add_argument("--run-root", default="runs")
   p.add_argument("--out-dir", default=None)
   p.add_argument("--episode-s", type=float, default=8.0)
+  p.add_argument("--num-episodes", type=int, default=5, help="Episodes averaged per (spec, gait) condition.")
   p.add_argument("--gaits", nargs="*", default=None)
   return p
 

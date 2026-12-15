@@ -223,16 +223,18 @@ def unitree_go2_slope_soft_env_cfg(
 def unitree_go2_ablation_paper_rewards_env_cfg(
   play: bool = False,
 ) -> ManagerBasedRlEnvCfg:
-  """Phase 4 — Baseline 1: Pure L4DC-2026 Paper Rewards on OUR exact SlopeSoft
-  terrain, curriculum, ground compliance randomization, and 99-dim Asymmetric Critic.
+  """Phase 4 — Baseline 1: Pure L4DC-2026 Paper Rewards on OUR exact 12-column
+  Hetero-Journal terrain, curriculum, ground compliance randomization, and
+  99-dim Asymmetric Critic (zero terrain-distribution confounding vs Ours).
 
   Removes:
     * 3D cycloidal swing arch & in-air gate (replaces with raw Euclidean Eq. 1)
     * Soft-ground sinkage forgiveness ``d_sink`` in hold, base_height, knee_height
     * ``premature_contact`` penalty and ``foot_clearance`` reward
     * ``calf2_collision`` exemption (uses full ``_ILLEGAL_GEOMS``)
+    * Phase 3 command duration curriculum (keeps paper's fixed 0.34-0.36 s)
   """
-  cfg = unitree_go2_slope_soft_env_cfg(play=play)
+  cfg = unitree_go2_hetero_journal_env_cfg(play=play)
 
   # Restore strict _ILLEGAL_GEOMS (no calf2 exemption)
   new_sensors = []
@@ -267,6 +269,9 @@ def unitree_go2_ablation_paper_rewards_env_cfg(
   contact_cmd = cfg.commands[COMMAND_NAME]
   assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
   contact_cmd.sink_mode = "none"
+  contact_cmd.resampling_time_range = (0.34, 0.36)
+  contact_cmd.duration_curriculum_init_range = None
+  contact_cmd.duration_curriculum_target_range = None
 
   if "base_height_below" in cfg.rewards:
     cfg.rewards["base_height_below"].params["allow_soft_sink"] = False
@@ -354,15 +359,16 @@ def unitree_go2_hetero_journal_env_cfg(
 def unitree_go2_ablation_no_sink_forgive_env_cfg(
   play: bool = False,
 ) -> ManagerBasedRlEnvCfg:
-  """Phase 4 — Baseline 2: ``Ours w/o Sink Forgiveness``.
+  """Phase 4 — Baseline 2: ``Ours w/o Sink Forgiveness`` on the exact same
+  12-column Hetero-Journal terrain & curriculum as ``Ours``.
 
-  Identical to ``unitree_go2_slope_soft_journal_env_cfg`` EXCEPT:
+  Identical to ``unitree_go2_hetero_journal_env_cfg`` EXCEPT:
     * Disables ``d_sink`` everywhere (``sink_mode="none"``, ``allow_soft_sink=False``)
     * Removes ``calf2_collision`` exemption (restores full ``_ILLEGAL_GEOMS``)
   Designed to expose Foot-Pulling Instability (force oscillation & stance chatter)
   and hold spatial error degradation on 20-deg soft spongy ground.
   """
-  cfg = unitree_go2_slope_soft_journal_env_cfg(play=play)
+  cfg = unitree_go2_hetero_journal_env_cfg(play=play)
   contact_cmd = cfg.commands[COMMAND_NAME]
   assert isinstance(contact_cmd, mdp.ContactGoalCommandCfg)
   contact_cmd.sink_mode = "none"

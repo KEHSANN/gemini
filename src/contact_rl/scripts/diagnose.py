@@ -440,7 +440,7 @@ def apply_diagnostic_batch(
     )
 
   # 4. Reset physics, root pose on slope, joints, and synchronize forward kinematics!
-  with torch.inference_mode():
+  with torch.no_grad():
     env.sim.reset(all_ids_int)
     env.scene.reset(all_ids_int)
     reset_root_state_on_terrain(
@@ -1105,7 +1105,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
         writer = StreamingVideoWriter(clip_path, fps=fps) if render_videos else None
         saved_frames: list[np.ndarray] = []
 
-        with torch.inference_mode():
+        with torch.no_grad():
           for step_i in range(max_steps):
             i_con = term.current_contact_goal.clone()
             sw_dt_vec = term.custom_switch_dt if term.custom_switch_dt is not None else pl.switch_dt

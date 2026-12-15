@@ -228,6 +228,56 @@ def render_transition_plot(
   img.save(out_png)
 
 
+def render_per_foot_transition_plot(
+  per_foot_trace: dict[str, np.ndarray],
+  out_png: Path,
+  ckpt_name: str,
+  gait_name: str,
+) -> None:
+  """Render a publication figure showing per-foot online compliance t_c(t) for
+  FL, FR, RL, RR across the Flat-Hard -> 20-deg Soft boundary (demonstrating
+  front feet FL/FR rising to ~72 ms ahead of hind feet RL/RR)."""
+  if not per_foot_trace:
+    return
+  out_png.parent.mkdir(parents=True, exist_ok=True)
+  try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    t_s = per_foot_trace["t_s"]
+    t_cross = float(per_foot_trace["t_cross_s"][0])
+    true_f = per_foot_trace["true_tc_feet_ms"]  # [T, 4]
+    est_f = per_foot_trace["est_tc_feet_ms"]  # [T, 4]
+
+    fig, ax = plt.subplots(1, 1, figsize=(10.2, 4.4), dpi=220)
+    labels = ("FL (Front-Left)", "FR (Front-Right)", "RL (Rear-Left)", "RR (Rear-Right)")
+    colors = ("#1f77b4", "#d62728", "#17becf", "#ff7f0e")
+    for fi in range(4):
+      col = colors[fi]
+      ax.plot(t_s, true_f[:, fi], linestyle="--", linewidth=1.4, color=col, alpha=0.65)
+      ax.plot(t_s, est_f[:, fi], linestyle="-", linewidth=2.0, color=col, label=labels[fi])
+
+    ax.axvline(t_cross, color="#b22222", linestyle=":", linewidth=1.6, label="Base Crosses Boundary")
+    rmse = float(np.sqrt(np.mean((est_f - true_f) ** 2))) if len(t_s) > 0 else float("nan")
+    ax.set_title(
+      f"Phase 1 Per-Foot Compliance Transition ({gait_name.upper()}, Per-Foot RMSE={rmse:.1f} ms — {ckpt_name})",
+      fontsize=11.0,
+      fontweight="bold",
+    )
+    ax.set_xlabel("Episode Time (s)", fontsize=10.5)
+    ax.set_ylabel("Per-Foot Compliance $t_c$ (ms)", fontsize=10.5)
+    ax.set_ylim(8.0, 88.0)
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(loc="upper left", ncol=3, fontsize=8.5, framealpha=0.92)
+    fig.tight_layout()
+    fig.savefig(out_png)
+    plt.close(fig)
+  except ImportError:
+    pass
+
+
 def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
   """Build a Flat-Hard -> 20-deg Soft ramp environment and evaluate online estimation."""
   import mujoco
@@ -392,12 +442,22 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
       dx = torch.clamp(xy_w[..., 0] - x_trans_w, min=0.0)
       return dx * tan_slope
 
+    def _piecewise_surface_normal(xy_w: torch.Tensor, env_ids: torch.Tensor | None = None) -> torch.Tensor:
+      del env_ids
+      w_s = torch.clamp(0.5 + (xy_w[..., 0] - x_trans_w) / 0.06, 0.0, 1.0).unsqueeze(-1)
+      v_shape = (1,) * (xy_w.dim() - 1) + (3,)
+      n_mix = (1.0 - w_s) * n_hard.view(v_shape) + w_s * n_soft.view(v_shape)
+      return n_mix / torch.clamp(torch.norm(n_mix, dim=-1, keepdim=True), min=1e-6)
+
     term.surface_height_at = _piecewise_surface_height  # type: ignore[method-assign]
+    term.surface_normal_at = _piecewise_surface_normal  # type: ignore[method-assign]
 
     max_steps = int(round(float(args.episode_s) / env.step_dt))
     summary_rows: list[dict[str, Any]] = []
     timeseries_rows: list[dict[str, Any]] = []
     traces_by_gait: dict[str, dict[str, np.ndarray]] = {}
+    ref_pf_gait = "trot" if "trot" in gaits else gaits[0]
+    ref_pf_trace: dict[str, np.ndarray] = {}
 
     for gname in gaits:
       gait_idx = GAITS.index(gname)
@@ -446,19 +506,30 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
       est_slope = np.zeros((max_steps, n), dtype=np.float64)
       true_tc_ms = np.zeros((max_steps, n), dtype=np.float64)
       est_tc_ms = np.zeros((max_steps, n), dtype=np.float64)
+      true_tc_feet_ms = np.zeros((max_steps, n, 4), dtype=np.float64)
+      est_tc_feet_ms = np.zeros((max_steps, n, 4), dtype=np.float64)
       true_dr = np.zeros((max_steps, n), dtype=np.float64)
       est_dr = np.zeros((max_steps, n), dtype=np.float64)
       base_x_hist = np.zeros((max_steps, n), dtype=np.float64)
+      active_hist = np.zeros((max_steps, n), dtype=bool)
+      ep_done = torch.zeros(n, device=device, dtype=torch.bool)
 
-      with torch.inference_mode():
+      with torch.no_grad():
         for step_i in range(max_steps):
-          # Update per-foot physical compliance & ground-truth normals dynamically
-          foot_x = term.foot_pos_w()[:, :, 0]  # [N, 4]
-          on_soft = foot_x >= x_trans_w  # [N, 4]
-          tc_f = torch.where(on_soft, spec.soft_tc, spec.hard_tc)
-          dr_f = torch.where(on_soft, spec.soft_dr, spec.hard_dr)
-          dmin_f = torch.where(on_soft, spec.soft_dmin, spec.hard_dmin)
-          w_f = torch.where(on_soft, spec.soft_width, spec.hard_width)
+          # Update per-foot physical compliance & ground-truth normals smoothly
+          # across +-3 cm at x_trans with buried-foot penetration protection.
+          foot_pos = term.foot_pos_w()  # [N, 4, 3]
+          foot_x = foot_pos[:, :, 0]  # [N, 4]
+          w_soft = torch.clamp(0.5 + (foot_x - x_trans_w) / 0.06, 0.0, 1.0)
+          z_s = _piecewise_surface_height(foot_pos[:, :, :2])
+          pen = (z_s + 0.022) - foot_pos[:, :, 2]
+          w_buried = torch.clamp((pen - 0.012) / 0.020, 0.0, 1.0)
+          w_eff = torch.nan_to_num(torch.maximum(w_soft, w_buried), nan=0.5, posinf=1.0, neginf=0.0)
+
+          tc_f = spec.hard_tc + w_eff * (spec.soft_tc - spec.hard_tc)
+          dr_f = spec.hard_dr + w_eff * (spec.soft_dr - spec.hard_dr)
+          dmin_f = spec.hard_dmin + w_eff * (spec.soft_dmin - spec.hard_dmin)
+          w_f = spec.hard_width + w_eff * (spec.soft_width - spec.hard_width)
 
           env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc_f
           env.sim.model.geom_solref[env_grid, geom_grid, 1] = dr_f
@@ -474,11 +545,12 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
           term.ground_dampratio[:] = dr_f.mean(dim=1)
 
           # Effective support normal under the 4 feet
-          n_feet = torch.where(on_soft.unsqueeze(-1), n_soft, n_hard)  # [N, 4, 3]
+          n_feet = _piecewise_surface_normal(foot_pos[:, :, :2])  # [N, 4, 3]
           n_eff = n_feet.mean(dim=1)
           n_eff = n_eff / torch.clamp(torch.norm(n_eff, dim=-1, keepdim=True), min=1e-6)
           term.env_normals[:] = n_eff
 
+          active_pre = ~ep_done
           actions = policy(obs)
           phys_est = unscale_phi_hat(policy.last_phi_hat)  # type: ignore[attr-defined]
 
@@ -488,26 +560,58 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
           est_slope[step_i] = phys_est["slope_deg"].cpu().numpy()
           true_tc_ms[step_i] = (1000.0 * tc_f.mean(dim=1)).cpu().numpy()
           est_tc_ms[step_i] = (1000.0 * phys_est["timeconst_s"]).cpu().numpy()
+          true_tc_feet_ms[step_i] = (1000.0 * tc_f).cpu().numpy()
+          est_tc_feet_ms[step_i] = (1000.0 * phys_est["foot_timeconst_s"]).cpu().numpy()
           true_dr[step_i] = dr_f.mean(dim=1).cpu().numpy()
           est_dr[step_i] = phys_est["dampratio"].cpu().numpy()
           base_x_hist[step_i] = (robot.data.root_link_pos_w[:, 0] - origin_x).cpu().numpy()
+          active_hist[step_i] = active_pre.cpu().numpy()
 
           obs, _, dones, _ = venv.step(actions)
+          ep_done |= dones.bool()
           reset_recurrent_state(policy, dones)
 
-      # Compute aggregate transition metrics across envs
-      mean_x = base_x_hist.mean(axis=1)
+      # Compute aggregate transition metrics strictly over living (active_hist) envs
+      # so fallen & auto-resetting robots never pull curves back toward x=0!
+      def _masked_step_mean(arr: np.ndarray) -> np.ndarray:
+        out = np.zeros((arr.shape[0],) + arr.shape[2:], dtype=np.float64)
+        for si in range(arr.shape[0]):
+          m = active_hist[si]
+          out[si] = arr[si, m].mean(axis=0) if np.any(m) else arr[si].mean(axis=0)
+        return out
+
+      def _masked_step_std(arr: np.ndarray) -> np.ndarray:
+        out = np.zeros(arr.shape[0], dtype=np.float64)
+        for si in range(arr.shape[0]):
+          m = active_hist[si]
+          out[si] = float(arr[si, m].std()) if np.any(m) else float(arr[si].std())
+        return out
+
+      mean_x = _masked_step_mean(base_x_hist)
       cross_idx = np.where(mean_x >= spec.x_trans)[0]
       t_cross_s = float(t_arr[cross_idx[0]]) if len(cross_idx) > 0 else float(0.5 * args.episode_s)
 
-      mean_true_s = true_slope.mean(axis=1)
-      mean_est_s = est_slope.mean(axis=1)
-      mean_true_tc = true_tc_ms.mean(axis=1)
-      mean_est_tc = est_tc_ms.mean(axis=1)
+      mean_true_s = _masked_step_mean(true_slope)
+      mean_est_s = _masked_step_mean(est_slope)
+      mean_true_tc = _masked_step_mean(true_tc_ms)
+      mean_est_tc = _masked_step_mean(est_tc_ms)
+      mean_true_tc_f = _masked_step_mean(true_tc_feet_ms)  # [T, 4]
+      mean_est_tc_f = _masked_step_mean(est_tc_feet_ms)  # [T, 4]
+      mean_true_dr = _masked_step_mean(true_dr)
+      mean_est_dr = _masked_step_mean(est_dr)
 
-      slope_rmse = float(np.sqrt(np.mean((est_slope - true_slope) ** 2)))
-      tc_rmse = float(np.sqrt(np.mean((est_tc_ms - true_tc_ms) ** 2)))
-      dr_rmse = float(np.sqrt(np.mean((est_dr - true_dr) ** 2)))
+      if np.any(active_hist):
+        slope_rmse = float(np.sqrt(np.mean((est_slope[active_hist] - true_slope[active_hist]) ** 2)))
+        tc_rmse = float(np.sqrt(np.mean((est_tc_ms[active_hist] - true_tc_ms[active_hist]) ** 2)))
+        per_foot_tc_rmse = float(
+          np.sqrt(np.mean((est_tc_feet_ms[active_hist] - true_tc_feet_ms[active_hist]) ** 2))
+        )
+        dr_rmse = float(np.sqrt(np.mean((est_dr[active_hist] - true_dr[active_hist]) ** 2)))
+      else:
+        slope_rmse = float(np.sqrt(np.mean((est_slope - true_slope) ** 2)))
+        tc_rmse = float(np.sqrt(np.mean((est_tc_ms - true_tc_ms) ** 2)))
+        per_foot_tc_rmse = float(np.sqrt(np.mean((est_tc_feet_ms - true_tc_feet_ms) ** 2)))
+        dr_rmse = float(np.sqrt(np.mean((est_dr - true_dr) ** 2)))
 
       slope_conv_ms = compute_convergence_time_ms(
         t_arr, mean_true_s, mean_est_s, t_cross_s, tol_abs=3.0, sustain_steps=5
@@ -521,6 +625,7 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
         "t_cross_s": round(t_cross_s, 3),
         "slope_rmse_deg": round(slope_rmse, 3),
         "tc_rmse_ms": round(tc_rmse, 3),
+        "per_foot_tc_rmse_ms": round(per_foot_tc_rmse, 3),
         "dampratio_rmse": round(dr_rmse, 4),
         "slope_conv_ms": round(slope_conv_ms, 1) if math.isfinite(slope_conv_ms) else float("nan"),
         "tc_conv_ms": round(tc_conv_ms, 1) if math.isfinite(tc_conv_ms) else float("nan"),
@@ -531,11 +636,18 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
         "t_cross_s": np.array([t_cross_s]),
         "true_slope_deg": mean_true_s,
         "est_slope_deg": mean_est_s,
-        "est_slope_std": est_slope.std(axis=1),
+        "est_slope_std": _masked_step_std(est_slope),
         "true_tc_ms": mean_true_tc,
         "est_tc_ms": mean_est_tc,
-        "est_tc_std": est_tc_ms.std(axis=1),
+        "est_tc_std": _masked_step_std(est_tc_ms),
       }
+      if gname == ref_pf_gait:
+        ref_pf_trace = {
+          "t_s": t_arr,
+          "t_cross_s": np.array([t_cross_s]),
+          "true_tc_feet_ms": mean_true_tc_f,
+          "est_tc_feet_ms": mean_est_tc_f,
+        }
       for si in range(max_steps):
         timeseries_rows.append({
           "gait": gname,
@@ -545,13 +657,21 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
           "est_slope_deg": round(float(mean_est_s[si]), 3),
           "true_tc_ms": round(float(mean_true_tc[si]), 3),
           "est_tc_ms": round(float(mean_est_tc[si]), 3),
-          "true_dr": round(float(true_dr[si].mean()), 4),
-          "est_dr": round(float(est_dr[si].mean()), 4),
+          "true_tc_FL_ms": round(float(mean_true_tc_f[si, 0]), 3),
+          "true_tc_FR_ms": round(float(mean_true_tc_f[si, 1]), 3),
+          "true_tc_RL_ms": round(float(mean_true_tc_f[si, 2]), 3),
+          "true_tc_RR_ms": round(float(mean_true_tc_f[si, 3]), 3),
+          "est_tc_FL_ms": round(float(mean_est_tc_f[si, 0]), 3),
+          "est_tc_FR_ms": round(float(mean_est_tc_f[si, 1]), 3),
+          "est_tc_RL_ms": round(float(mean_est_tc_f[si, 2]), 3),
+          "est_tc_RR_ms": round(float(mean_est_tc_f[si, 3]), 3),
+          "true_dr": round(float(mean_true_dr[si]), 4),
+          "est_dr": round(float(mean_est_dr[si]), 4),
         })
       print(
         f"[estimator | {gname:5s}] cross={t_cross_s:.2f}s  "
         f"Slope RMSE={slope_rmse:.2f} deg (conv={row['slope_conv_ms']} ms)  "
-        f"tc RMSE={tc_rmse:.2f} ms (conv={row['tc_conv_ms']} ms)",
+        f"tc RMSE={tc_rmse:.2f} ms / PerFoot={per_foot_tc_rmse:.2f} ms (conv={row['tc_conv_ms']} ms)",
         flush=True,
       )
 
@@ -569,6 +689,10 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
 
     plot_png = out_dir / "estimator_transition_plot.png"
     render_transition_plot(traces_by_gait, summary_rows, plot_png, src_ckpt.name)
+    if ref_pf_trace:
+      pf_png = out_dir / "estimator_per_foot_transition_plot.png"
+      render_per_foot_transition_plot(ref_pf_trace, pf_png, src_ckpt.name, ref_pf_gait)
+      print(f"[DONE] Saved Phase 1 per-foot plot: {pf_png}")
     print(f"[DONE] Saved Phase 1 metrics: {metrics_csv}")
     print(f"[DONE] Saved Phase 1 plot   : {plot_png}")
     return out_dir

@@ -450,7 +450,7 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
         clip_name = f"{regime.key}_{gname}.mp4"
         writer = StreamingVideoWriter(video_dir / clip_name, fps=fps) if render_videos else None
 
-        with torch.inference_mode():
+        with torch.no_grad():
           for step_i in range(max_steps):
             if regime.is_spatial_compliance:
               update_spatial_foot_compliance(env, None, asset_cfg=foot_asset_cfg, command_name="contact")

@@ -41,6 +41,9 @@ METRIC_SPECS: tuple[tuple[str, str, int], ...] = (
   ("lateral_drift_cm", "Lat. Drift (cm)", 2),
   ("foot_pulling_force_osc_n", "Force Osc. (N)", 2),
   ("stance_chatter_hz", "Chatter (Hz)", 3),
+  ("illegal_contact_pct", "Illegal (%)", 2),
+  ("est_slope_rmse_deg", "Slope RMSE (deg)", 2),
+  ("est_per_foot_tc_rmse_ms", "Per-Foot tc RMSE (ms)", 2),
 )
 
 

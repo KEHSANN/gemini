@@ -156,7 +156,7 @@ def run_sinkage_analysis(args: argparse.Namespace) -> Path:
         fz_samples: list[np.ndarray] = []
         dyn_samples: list[np.ndarray] = []
 
-        with torch.inference_mode():
+        with torch.no_grad():
           for _ in range(max_steps):
             obs, _, dones, _ = venv.step(policy(obs))
             reset_recurrent_state(policy, dones)

@@ -161,7 +161,7 @@ def rollout(cfg: EvalConfig, ckpt: Path, device: str, gait: str | None, duration
     obs = venv.get_observations()
     max_steps = int(env.max_episode_length) + 1
     t0 = time.time()
-    with torch.inference_mode():
+    with torch.no_grad():
       for k in range(max_steps):
         i_con = term.current_contact_goal.clone()
         goal = term.goal_pos_w[:, :, 0, :].clone()

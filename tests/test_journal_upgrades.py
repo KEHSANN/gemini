@@ -467,6 +467,74 @@ def test_nan_defense_in_depth_configured() -> None:
   assert w_eff(-0.05, 0.035) == 1.0
 
 
+def test_journal_gap_closures() -> None:
+  """Verify all 5 journal gap fixes: no inference_mode in GPU eval scripts,
+  unified 12-col Hetero baselines, Phase 1 active mask + per-foot plot,
+  Phase 5 split mechanical tiles + multi-episode averaging, and Phase 2 aggregator metrics."""
+  import ast
+
+  # 1. Zero torch.inference_mode() in the 5 GPU eval scripts
+  gpu_eval_scripts = (
+    "eval_heterogeneous_terrains.py",
+    "eval_estimator_transition.py",
+    "analyze_sinkage.py",
+    "diagnose.py",
+    "evaluate.py",
+  )
+  for name in gpu_eval_scripts:
+    txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
+    assert "torch.inference_mode(" not in txt, f"{name} still uses torch.inference_mode()!"
+    assert "torch.no_grad()" in txt, f"{name} missing torch.no_grad()!"
+
+  # 2. Both PaperRewards and NoSinkForgive inherit from unitree_go2_hetero_journal_env_cfg
+  env_path = _ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "env_cfgs.py"
+  env_src = env_path.read_text(encoding="utf-8")
+  tree = ast.parse(env_src, filename=str(env_path))
+  fn_map = {n.name: ast.get_source_segment(env_src, n) or "" for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+  assert "unitree_go2_hetero_journal_env_cfg(play=play)" in fn_map["unitree_go2_ablation_paper_rewards_env_cfg"]
+  assert "unitree_go2_hetero_journal_env_cfg(play=play)" in fn_map["unitree_go2_ablation_no_sink_forgive_env_cfg"]
+  assert "duration_curriculum_init_range = None" in fn_map["unitree_go2_ablation_paper_rewards_env_cfg"]
+
+  # 3. Phase 1 transition script: active masking, smooth blend, and per-foot transition plot
+  est_tr = (_ROOT / "src" / "contact_rl" / "scripts" / "eval_estimator_transition.py").read_text(encoding="utf-8")
+  assert "active_pre = ~ep_done" in est_tr
+  assert "estimator_per_foot_transition_plot.png" in est_tr
+  assert "_piecewise_surface_normal" in est_tr
+  assert "est_tc_FL_ms" in est_tr and "per_foot_tc_rmse_ms" in est_tr
+
+  # 4. Phase 5 Sim-to-Sim: split mechanical tiles, --num-episodes, and zero-shot left/right tc logging
+  from contact_rl.scripts.eval_sim2sim_cpu import SPRING_TILE_SPECS, build_arg_parser
+
+  split_specs = [s for s in SPRING_TILE_SPECS if s.key == "tile_04_split_stiffness_tiles"]
+  assert len(split_specs) == 1 and split_specs[0].split_spring_tiles is True and split_specs[0].use_spring_tiles is True
+  parsed = build_arg_parser().parse_args(["--num-episodes", "10"])
+  assert parsed.num_episodes == 10
+  sim_src = (_ROOT / "src" / "contact_rl" / "scripts" / "eval_sim2sim_cpu.py").read_text(encoding="utf-8")
+  assert "est_tc_right_minus_left_ms" in sim_src and "run_cpu_spec_multi_episode" in sim_src
+
+  # 5. Aggregator includes Phase 2 hetero metrics when present and omits when absent
+  with tempfile.TemporaryDirectory() as tmp:
+    p_het = Path(tmp) / "het.csv"
+    with open(p_het, "w", newline="", encoding="utf-8") as f:
+      w = csv.DictWriter(
+        f,
+        fieldnames=[
+          "condition_key", "gait", "survival_rate_pct", "tracking_error_cm",
+          "illegal_contact_pct", "est_slope_rmse_deg", "est_per_foot_tc_rmse_ms",
+        ],
+      )
+      w.writeheader()
+      w.writerow({
+        "condition_key": "03_split_stiffness", "gait": "trot",
+        "survival_rate_pct": 100.0, "tracking_error_cm": 6.5,
+        "illegal_contact_pct": 0.0, "est_slope_rmse_deg": 2.4, "est_per_foot_tc_rmse_ms": 8.9,
+      })
+    s_het = aggregate_methods([("Ours", [p_het])])
+    md_het = format_markdown_table(s_het)
+    assert "Illegal (%)" in md_het and "Slope RMSE (deg)" in md_het and "Per-Foot tc RMSE (ms)" in md_het
+    assert abs(s_het[0]["est_per_foot_tc_rmse_ms_mean"] - 8.9) < 1e-6
+
+
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
   test_dynamic_sinkage_formula_bounds_and_scaling()
@@ -480,4 +548,5 @@ if __name__ == "__main__":
   test_terrain_metadata_survives_geom_rename_and_seamless_collision()
   test_nan_defense_in_depth_configured()
   test_per_foot_8d_estimator_and_undulating_soft_fixes()
+  test_journal_gap_closures()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")
