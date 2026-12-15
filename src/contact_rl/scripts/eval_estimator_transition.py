@@ -386,6 +386,7 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
   agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, snap_ckpt)
   env_cfg.scene.num_envs = int(args.num_envs)
   env_cfg.episode_length_s = float(args.episode_s)
+  env_cfg.events.pop("spatial_foot_compliance", None)
   env_cfg.scene.terrain = TerrainEntityCfg(
     terrain_type="generator",
     terrain_generator=TerrainGeneratorCfg(

@@ -972,8 +972,10 @@ def compose_grid_frame(frames: list[np.ndarray], cols: int = 4) -> np.ndarray:
 def run_diagnostics(args: argparse.Namespace) -> Path:
   import torch
   from mjlab.envs import ManagerBasedRlEnv
+  from dataclasses import replace
   from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
   from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
+  from mjlab.terrains import TerrainEntityCfg
   from mjlab.utils.torch import configure_torch_backends
 
   import contact_rl
@@ -984,6 +986,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
   )
   from contact_rl.tasks.contact.mdp import ContactGoalCommand
   from contact_rl.tasks.contact.mdp.planning import GAITS, unit
+  from contact_rl.tasks.contact.mdp.terrains import SLOPE_SOFT_TERRAINS_CFG
   from contact_rl.utils import checkpoints as ck
   from contact_rl.utils import runtime as rt
   from contact_rl.utils.journal_metrics import JournalMetricsTracker
@@ -1038,6 +1041,15 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
   agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, snap_ckpt)
   env_cfg.scene.num_envs = total_envs
   env_cfg.episode_length_s = args.episode_s
+  # Pin terrain strictly to 8-col SLOPE_SOFT_TERRAINS_CFG so CONDITIONS col indices
+  # (0=flat, 2=+X uphill, 3=-X downhill, 4=+Y side-slope) stay exact even when
+  # --task is a 12-col Hetero-Journal or ablation task!
+  env_cfg.scene.terrain = TerrainEntityCfg(
+    terrain_type="generator",
+    terrain_generator=replace(SLOPE_SOFT_TERRAINS_CFG),
+    max_init_terrain_level=None,
+  )
+  env_cfg.events.pop("spatial_foot_compliance", None)
   env_cfg.viewer.width = args.video_width
   env_cfg.viewer.height = args.video_height
   # Closer side-elevation camera so foot indentation into light-brown ground is crystal clear!

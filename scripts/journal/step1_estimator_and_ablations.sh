@@ -25,17 +25,17 @@ OURS_CSVS=()
 PAPER_CSVS=()
 
 for SEED in "${SEEDS[@]}"; do
-  echo "=== [Step 1] Training Ours (Phases 1+3) | seed=$SEED ==="
-  uv run --no-sync contact-train Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2 \
+  echo "=== [Step 1] Training Ours (Unified 12-Col Hetero-Journal) | seed=$SEED ==="
+  uv run --no-sync contact-train Mjlab-Contact-Hetero-Journal-Unitree-Go2 \
     --resume-from "$BASE_CKPT" \
     --agent.seed "$SEED" \
     --agent.max-iterations "$ITERS" \
     --agent.run-name "journal_ours_s${SEED}"
 
-  OURS_RUN=$(resolve_seed_run "runs/go2_contact_journal" "journal_ours_s${SEED}")
+  OURS_RUN=$(resolve_seed_run "runs/go2_contact_hetero_journal" "journal_ours_s${SEED}")
   OURS_DIR="$OUT_ROOT/diag_ours_s${SEED}"
   uv run --no-sync contact-diagnose \
-    --task Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2 \
+    --task Mjlab-Contact-Hetero-Journal-Unitree-Go2 \
     --checkpoint "${OURS_RUN}:best" \
     --out-dir "$OURS_DIR" \
     --render-videos "$([ "$SEED" = "42" ] && echo True || echo False)"
@@ -43,7 +43,7 @@ for SEED in "${SEEDS[@]}"; do
 
   if [ "$SEED" = "42" ]; then
     uv run --no-sync contact-eval-estimator \
-      --task Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2 \
+      --task Mjlab-Contact-Hetero-Journal-Unitree-Go2 \
       --checkpoint "${OURS_RUN}:best" \
       --out-dir "$OUT_ROOT/estimator_transition_s42"
   fi

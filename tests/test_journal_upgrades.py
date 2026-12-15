@@ -534,6 +534,13 @@ def test_journal_gap_closures() -> None:
     assert "Illegal (%)" in md_het and "Slope RMSE (deg)" in md_het and "Per-Foot tc RMSE (ms)" in md_het
     assert abs(s_het[0]["est_per_foot_tc_rmse_ms_mean"] - 8.9) < 1e-6
 
+  # 6. diagnose.py and analyze_sinkage.py pin terrain strictly to SLOPE_SOFT_TERRAINS_CFG
+  #    so CONDITIONS col indices (0=flat, 2=uphill, 3=downhill, 4=side) never break on 12-col tasks!
+  for name in ("diagnose.py", "analyze_sinkage.py"):
+    txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
+    assert "replace(SLOPE_SOFT_TERRAINS_CFG)" in txt, f"{name} must pin SLOPE_SOFT_TERRAINS_CFG!"
+    assert 'pop("spatial_foot_compliance", None)' in txt, f"{name} must remove spatial_foot_compliance!"
+
 
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()

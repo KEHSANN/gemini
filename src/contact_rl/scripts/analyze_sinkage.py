@@ -24,7 +24,7 @@ import argparse
 import csv
 import shutil
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +88,7 @@ def run_sinkage_analysis(args: argparse.Namespace) -> Path:
   from mjlab.envs import ManagerBasedRlEnv
   from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
   from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
+  from mjlab.terrains import TerrainEntityCfg
   from mjlab.utils.torch import configure_torch_backends
 
   import contact_rl
@@ -97,6 +98,7 @@ def run_sinkage_analysis(args: argparse.Namespace) -> Path:
   from contact_rl.tasks.contact.contact_env_cfg import FEET_SENSOR_NAME
   from contact_rl.tasks.contact.mdp import ContactGoalCommand
   from contact_rl.tasks.contact.mdp.planning import GAITS
+  from contact_rl.tasks.contact.mdp.terrains import SLOPE_SOFT_TERRAINS_CFG
   from contact_rl.utils import checkpoints as ck
   from contact_rl.utils import runtime as rt
   from contact_rl.utils.policy_state import reset_recurrent_state
@@ -126,6 +128,14 @@ def run_sinkage_analysis(args: argparse.Namespace) -> Path:
   agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, snap_ckpt)
   env_cfg.scene.num_envs = num_envs
   env_cfg.episode_length_s = float(args.episode_s)
+  # Pin terrain strictly to 8-col SLOPE_SOFT_TERRAINS_CFG so CONDITIONS col indices
+  # (0=flat, 2=+X uphill, 3=-X downhill) stay exact for any --task!
+  env_cfg.scene.terrain = TerrainEntityCfg(
+    terrain_type="generator",
+    terrain_generator=replace(SLOPE_SOFT_TERRAINS_CFG),
+    max_init_terrain_level=None,
+  )
+  env_cfg.events.pop("spatial_foot_compliance", None)
 
   env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=None)
   try:
