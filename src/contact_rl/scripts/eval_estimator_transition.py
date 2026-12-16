@@ -472,6 +472,20 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
 
       # Start on Flat Hard well before x_trans
       term.env_normals[:] = n_hard
+      env.sim.model.geom_solref[env_grid, geom_grid, 0] = spec.hard_tc
+      env.sim.model.geom_solref[env_grid, geom_grid, 1] = spec.hard_dr
+      env.sim.model.geom_solimp[env_grid, geom_grid, 0] = spec.hard_dmin
+      env.sim.model.geom_solimp[env_grid, geom_grid, 1] = 0.95
+      env.sim.model.geom_solimp[env_grid, geom_grid, 2] = spec.hard_width
+      term.foot_compliance[:, :, 0] = spec.hard_tc
+      term.foot_compliance[:, :, 1] = spec.hard_dr
+      term.foot_compliance[:, :, 2] = spec.hard_dmin
+      term.foot_compliance[:, :, 3] = spec.hard_width
+      term.ground_compliance[:, 0] = spec.hard_tc
+      term.ground_compliance[:, 1] = spec.hard_dmin
+      term.ground_dampratio[:] = spec.hard_dr
+      term.custom_switch_dt = torch.full((n,), 0.35, device=device)
+      term.current_switch_dt[:] = 0.35
       env.sim.reset(all_ids_int)
       env.scene.reset(all_ids_int)
       reset_root_state_on_terrain(
@@ -525,7 +539,17 @@ def run_estimator_transition_eval(args: argparse.Namespace) -> Path:
           z_s = _piecewise_surface_height(foot_pos[:, :, :2])
           pen = (z_s + 0.022) - foot_pos[:, :, 2]
           w_buried = torch.clamp((pen - 0.012) / 0.020, 0.0, 1.0)
-          w_eff = torch.nan_to_num(torch.maximum(w_soft, w_buried), nan=0.5, posinf=1.0, neginf=0.0)
+          # Gate buried-foot guard by previous compliance so a foot that was already
+          # soft stays protected while crossing Soft->Hard, while a rigid Hard foot
+          # never spontaneously softens during initial spawn drop or hard landings.
+          tc_span = max(float(spec.soft_tc) - float(spec.hard_tc), 1e-4)
+          w_prev = torch.clamp((term.foot_compliance[:, :, 0] - spec.hard_tc) / tc_span, 0.0, 1.0)
+          w_eff = torch.nan_to_num(
+            torch.maximum(w_soft, torch.minimum(w_prev, w_buried)),
+            nan=0.5,
+            posinf=1.0,
+            neginf=0.0,
+          )
 
           tc_f = spec.hard_tc + w_eff * (spec.soft_tc - spec.hard_tc)
           dr_f = spec.hard_dr + w_eff * (spec.soft_dr - spec.hard_dr)

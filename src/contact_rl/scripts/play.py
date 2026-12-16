@@ -201,6 +201,8 @@ def run(task_id: str, cfg) -> None:
       )
     else:
       raise SystemExit("Pass --checkpoint (e.g. 'best'), --checkpoint-file or --wandb-run-path.")
+    from contact_rl.tasks.contact.rl.estimator_ppo import auto_match_actor_cfg_to_checkpoint
+    agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, ckpt)
     print(f"[play] checkpoint: {ckpt}")
 
   env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode="rgb_array" if (cfg.video and trained) else None)

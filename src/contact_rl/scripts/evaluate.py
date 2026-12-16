@@ -116,6 +116,8 @@ def rollout(cfg: EvalConfig, ckpt: Path, device: str, gait: str | None, duration
 
   env_cfg = load_env_cfg(cfg.task, play=True)
   agent_cfg = load_rl_cfg(cfg.task)
+  from contact_rl.tasks.contact.rl.estimator_ppo import auto_match_actor_cfg_to_checkpoint
+  agent_cfg = auto_match_actor_cfg_to_checkpoint(agent_cfg, ckpt)
   env_cfg.seed = cfg.seed
   env_cfg.scene.num_envs = cfg.num_envs
   env_cfg.episode_length_s = cfg.episode_s  # finite horizon -> real time-outs

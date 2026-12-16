@@ -11,7 +11,7 @@
 
 | Phase | Scope | Code Status | Branch(es) |
 | --- | --- | --- | --- |
-| **Phase 1** | Online Terrain & Compliance Estimator ($\hat{\phi}_t = (\hat{n}_x, \hat{n}_y, \hat{n}_z, \hat{t}_c/0.08, \hat{d}_r)$) + supervised PPO loss ($\lambda=0.75$) + detached feedback injection + zero-shock `256 -> 261` legacy checkpoint migration + Flat-Hard → 20° Soft transition evaluator (`contact-eval-estimator`) | `[DONE]` | `v14-journal-suite`, `exp/phase1-online-estimator` |
+| **Phase 1** | Online Terrain & Per-Foot Compliance Estimator ($\hat{\phi}_t = (\hat{n}_x, \hat{n}_y, \hat{n}_z, \hat{t}_{c,\text{FL..RR}}/0.08, \hat{d}_r)$, 8D) + weighted supervised PPO loss ($\lambda=0.75$, `t_c` weight `2.0x`) + detached feedback injection + zero-shock `0D -> 8D` (`256 -> 264`) and `5D -> 8D` (`261 -> 264`) migration + Adam shape validation + Flat-Hard → 20° Soft transition evaluator (`contact-eval-estimator`) | `[DONE]` | `v14-journal-suite`, `exp/phase1-online-estimator` |
 | **Phase 2** | Independent per-foot `surface_height_at` / `surface_normal_at` / `effective_support_normal_w` + 3 new terrains (`HfUndulatingSinusoidalTerrainCfg`, `SplitStiffnessTerrainCfg`, `StepChangeStiffnessTerrainCfg`) + 50 Hz CUDA-graph-safe `update_spatial_foot_compliance` + evaluator/videos (`contact-eval-hetero`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
 | **Phase 3** | Force-dependent dynamic $d_{\text{sink,dyn},i} = \text{clip}(0.55(t_{c,i}-0.025)(F_{z,i}/55), 0, 0.052)$, fixed all 5 constant-`0.35s` `switch_dt` bugs, curriculum command duration expansion $S: [0.34, 0.36] \to [0.25, 0.55]$, empirical sinkage analyzer (`contact-analyze-sinkage`) | `[DONE]` | `v14-journal-suite`, `exp/phase2-3-heterogeneous-dynsink` |
 | **Phase 4** | Controlled Non-Obvious Baselines (1: Paper Rewards on our Curriculum+Critic, 2: w/o Sink Forgiveness + Foot-Pulling Instability, 3: w/o Online Estimator) + Biomechanical Metrics (`CoT`, Peak Torque, Landing Impact Force, Lateral Drift, Foot-Pulling Force Osc, Stance Chatter) + 3-seed `mean ± std` CSV/MD/LaTeX aggregator (`contact-aggregate-ablations`) | `[DONE]` | `v14-journal-suite`, `ablation/paper-rewards-slopesoft`, `ablation/no-sink-forgiveness`, `ablation/no-online-estimator` |
@@ -42,8 +42,8 @@
 | --- | --- |
 | `Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2` | Phases 1 + 3 (Online Estimator + Dynamic $d_{\text{sink,dyn},i}$ + $S \in [0.25, 0.55]$ on 8-regime SlopeSoft) |
 | `Mjlab-Contact-Hetero-Journal-Unitree-Go2` | Full Phases 1 + 2 + 3 (Planar + Undulating 20° + Split-Stiffness + Step-Change + Estimator + Dynamic $d_{\text{sink}}$) |
-| `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` | Phase 4 Baseline 1: Pure L4DC-2026 Eq. 1–3 rewards + our SlopeSoft curriculum & 99-dim Critic |
-| `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` | Phase 4 Baseline 2: `Ours w/o Sink Forgiveness` ($d_{\text{sink}} = 0$, `calf2` penalized) |
+| `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` | Phase 4 Baseline 1: Pure L4DC-2026 Eq. 1–3 rewards + unified 12-col `Hetero-Journal` terrain, curriculum & 99-dim Critic |
+| `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` | Phase 4 Baseline 2: `Ours w/o Sink Forgiveness` ($d_{\text{sink}} = 0$, `calf2` penalized) on the same 12-col `Hetero-Journal` terrain |
 | `Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2` | Phase 4 Baseline 3: Heterogeneous + Dynamic $d_{\text{sink}}$ w/o Online Estimator |
 
 ---
@@ -83,7 +83,18 @@ CKPT=/path/to/best.pt bash scripts/journal/step3_sim2sim_validation.sh
 
 ---
 
-## 6. Continuation Prompt for Any Future AI Assistant
+## 6. Current Experimental Status (Kaggle `seed=42`, Dec 2026)
+
+* **5D (`iter 34700`) → 8D (`iter 37100`) → 8D+2500 (`iter 39250`)** trained cleanly on Kaggle T4 (0 NaNs).
+* **Phase 2 `contact-eval-hetero` (`n=128`, 3,200 rollouts = 25 combos × 128):**
+  * `best_37100.pt` (champion): **`96.06%`** mean survival, `20/25` combos at `100%`, `126/640` falls on `Undulating 20° Soft`, `est_tc_rmse = 10.82 ms`, mean illegal contact `3.34%` on `Undulating 20° Soft`.
+  * `best_39250.pt`: `95.50%` mean survival, `20/25` combos at `100%`, `144/640` falls on `Undulating 20° Soft`, `est_tc_rmse = 10.41 ms`, mean illegal contact `5.57%` on `Undulating 20° Soft` (rejected by pre-registered rule; `37100` stays champion).
+* **Important scientific finding:** Mean `t_c` RMSE is strong (`6–12 ms`), and Phase 1 transition tracks Flat-Hard → 20° Soft (`3.16–4.70°` slope RMSE, `8.53–12.21 ms` `t_c` RMSE, `160–220 ms` trot convergence). However, the 4 per-foot `t_c` outputs remain collapsed to the scalar mean (`~26.5 ms` per-foot RMSE on `Split-Stiffness`, matching the `|72-20|/2 = 26.0 ms` scalar-mean lower bound) because `>96%` of training steps have symmetric per-foot compliance. Do **not** claim per-foot separation in the manuscript unless differential per-foot training exposure is added; alternatively, report the honest observability analysis (mean collapse + roll-tilt vs slope ambiguity `~7.5°` on flat `Split-Stiffness`).
+* **Next runs:** (1) Re-run `contact-sim2sim` on Kaggle **CPU-only** (0 GPU quota) with `best_37100.pt` (fixed `torch.inference_mode()` crash in `StandaloneActorPolicy.reset()`). (2) Re-run Phase 1 (`contact-eval-estimator`, now with `w_prev` buried-foot guard), Phase 3 (`contact-analyze-sinkage`), and 40-regime `contact-diagnose` on `best_37100.pt` so all manuscript tables share one checkpoint. (3) Run Phase 4 controlled baselines (`Ours`, `PaperRewards`, `NoSinkForgive`, `NoEstimator`) starting strictly from `model_7800.pt` across 3 seeds.
+
+---
+
+## 7. Continuation Prompt for Any Future AI Assistant
 
 If you hand this GitHub URL (`https://github.com/KEHSANN/gemini/tree/v14-journal-suite`) to another AI assistant (for example, on your GPU server to run experiments, tune hyperparameters after seeing GPU curves, or draft the journal manuscript):
 

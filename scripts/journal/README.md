@@ -16,7 +16,7 @@ export UV_NO_SYNC=1
 ```bash
 BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step1_estimator_and_ablations.sh
 ```
-* Trains `Ours (Phases 1+3)` (`Mjlab-Contact-SlopeSoft-Journal-Unitree-Go2`) and `Baseline 1 (Paper Rewards)` (`Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2`) from `model_7800.pt` across 3 seeds (`42, 43, 44`) with identical iteration budgets.
+* Trains `Ours (Unified 12-Col Hetero-Journal)` (`Mjlab-Contact-Hetero-Journal-Unitree-Go2`) and `Baseline 1 (Paper Rewards)` (`Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2`) from `model_7800.pt` across 3 seeds (`42, 43, 44`) with identical iteration budgets.
 * Runs `contact-eval-estimator` (Flat-Hard → 20° Soft step-response plot, convergence ms, RMSE).
 * Runs `contact-diagnose` (with CoT, Peak Torque, Landing Impact, Lateral Drift, Force Osc) and `contact-aggregate-ablations` (`mean ± std` CSV, Markdown, and LaTeX `ablation_table.tex`).
 
@@ -25,7 +25,7 @@ BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step1_estimator_and_ablati
 BASE_CKPT=/path/to/model_7800.pt bash scripts/journal/step2_dynsink_and_hetero.sh
 ```
 * Measures empirical sinkage depth vs normal force across all 5 gaits (`contact-analyze-sinkage`).
-* Trains full `Mjlab-Contact-Hetero-Journal-Unitree-Go2` (Phases 1+2+3), `Baseline 2 (NoSinkForgive)`, and `Baseline 3 (NoEstimator)` across seeds `42, 43, 44`.
+* Reuses the `Ours` (`journal_ours_s${SEED}`) checkpoints from Step 1 automatically when `REUSE_OURS=1` (default) to avoid retraining the same model twice; trains `Baseline 2 (NoSinkForgive)` and `Baseline 3 (NoEstimator)` across seeds `42, 43, 44`.
 * Generates updated Figure 6 curves (`S in [0.20, 0.90] s`), Jump `20° Down Soft` table, and Phase 2 Heterogeneous Terrain tables & videos (`contact-eval-hetero`).
 
 ### Priority Step 3 — Phase 5 (Zero-Shot C-MuJoCo Cross-Solver & 360-Tile Mechanical Spring-Damper Validation)

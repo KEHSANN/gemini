@@ -205,7 +205,9 @@ class StandaloneActorPolicy:
     if self.mode == "onnx":
       self.h = np.zeros(self.h_shape, dtype=np.float32)
     else:
-      self._h.zero_()
+      self._h = self._torch.zeros(
+        self.num_layers, 1, self.hidden_dim, dtype=self._h.dtype, device=self._h.device
+      )
 
   def act(self, obs_87: np.ndarray) -> np.ndarray:
     x_np = np.asarray(obs_87, dtype=np.float32).reshape(1, -1)
@@ -216,7 +218,7 @@ class StandaloneActorPolicy:
       return np.asarray(outs[0], dtype=np.float64).reshape(-1)
 
     torch = self._torch
-    with torch.inference_mode():
+    with torch.no_grad():
       x = torch.from_numpy(x_np)
       if self._obs_mean is not None and self._obs_std is not None:
         x = (x - self._obs_mean) / (self._obs_std + self._obs_eps)
@@ -224,11 +226,11 @@ class StandaloneActorPolicy:
       h_vec = out.squeeze(0)
       if self.estimator is not None:
         phi = self.estimator(h_vec)
-        self.last_phi_hat = phi.squeeze(0).numpy()
+        self.last_phi_hat = phi.squeeze(0).detach().cpu().numpy().copy()
         if self.inject_estimate:
           h_vec = torch.cat([h_vec, phi], dim=-1)
       act = self.mlp(h_vec).squeeze(0)
-      return act.numpy().astype(np.float64)
+      return act.detach().cpu().numpy().astype(np.float64)
 
 
 # -----------------------------------------------------------------------------
@@ -745,7 +747,7 @@ def run_cpu_episode(
     [init_sens] * (obs_sub_delay + 1), maxlen=obs_sub_delay + 1
   )
   act_sub_queue: deque[np.ndarray] = deque(
-    [DEFAULT_Q.copy()] * (act_sub_delay + 1), maxlen=act_sub_delay + 1
+    [(DEFAULT_Q + dq_init).copy()] * (act_sub_delay + 1), maxlen=act_sub_delay + 1
   )
 
   last_action = np.zeros(12, dtype=np.float64)

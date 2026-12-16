@@ -9,7 +9,7 @@ Provides:
   * ``StepChangeStiffnessTerrainCfg``  : Phase 2.3 sequential Hard->Soft->Hard and
       Soft->Hard->Soft stiffness step-change corridors
   * ``SLOPE_SOFT_TERRAINS_CFG``        : original 8x8 planar slope curriculum
-  * ``HETEROGENEOUS_SLOPE_SOFT_TERRAINS_CFG`` : Phase 2 8x10 mixed planar + undulating
+  * ``HETEROGENEOUS_SLOPE_SOFT_TERRAINS_CFG`` : Phase 2 8x12 mixed planar + undulating
       + split-stiffness + step-change training curriculum
   * ``HETEROGENEOUS_EVAL_TERRAINS_CFG`` : Phase 2 dedicated 4-regime evaluation suite
 """

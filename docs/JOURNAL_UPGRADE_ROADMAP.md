@@ -7,13 +7,14 @@ This document captures the complete mathematical, physical, and software enginee
 ### Architecture
 * **Blind Actor Input (87 dims, unchanged):** joint pos/vel rel, last actions, 33-dim contact goal, 12-dim feet-to-goal vector, 6-dim IMU (`base_ang_vel`, `projected_gravity`). **Zero privileged inputs at inference.**
 * **GRU Backbone:** 1-layer GRU (`87 -> 256`), identical to `model_7800` / `model_28100`.
-* **Auxiliary Estimator Head:** 2-layer MLP `256 -> 64 (ELU) -> 5` predicting
-  $$\hat{\phi}_t = \left(\hat{n}_{x,b},\; \hat{n}_{y,b},\; \hat{n}_{z,b},\; \frac{\hat{t}_c}{0.08},\; \hat{d}_r\right)$$
-  in the yaw-aligned base frame. Scaling $t_c / 0.08 \in [0.225, 1.0]$ aligns all 5 targets to $\mathcal{O}(1)$ so MSE balances slope normal and compliance impedance.
-* **Concurrent State-Estimation Feedback (Ji et al., IEEE RA-L 2022):** When `inject_estimate_into_actor=True`, the action MLP receives $[h_t, \operatorname{stopgrad}(\hat{\phi}_t)] \in \mathbb{R}^{261}$. Stopping gradients at $\hat{\phi}_t$ into the policy MLP keeps $\hat{\phi}_t$ strictly physically calibrated by $\mathcal{L}_{\text{est}}$ while $\mathcal{L}_{\text{est}}$ backpropagates through `estimator` and `rnn`!
+* **Auxiliary Estimator Head:** 2-layer MLP `256 -> 64 (ELU) -> 8` predicting
+  $$\hat{\phi}_t = \left(\hat{n}_{x,b},\; \hat{n}_{y,b},\; \hat{n}_{z,b},\; \frac{\hat{t}_{c,\text{FL}}}{0.08},\; \frac{\hat{t}_{c,\text{FR}}}{0.08},\; \frac{\hat{t}_{c,\text{RL}}}{0.08},\; \frac{\hat{t}_{c,\text{RR}}}{0.08},\; \hat{d}_r\right)$$
+  in the yaw-aligned base frame (backward-compatible with legacy 5D mean-compliance checkpoints). Scaling $t_c / 0.08 \in [0.225, 1.0]$ aligns all 8 targets to $\mathcal{O}(1)$ so weighted MSE balances slope normal and compliance impedance.
+* **Concurrent State-Estimation Feedback (Ji et al., IEEE RA-L 2022):** When `inject_estimate_into_actor=True`, the action MLP receives $[h_t, \operatorname{stopgrad}(\hat{\phi}_t)] \in \mathbb{R}^{264}$. Stopping gradients at $\hat{\phi}_t$ into the policy MLP keeps $\hat{\phi}_t$ strictly physically calibrated by $\mathcal{L}_{\text{est}}$ while $\mathcal{L}_{\text{est}}$ backpropagates through `estimator` and `rnn`!
 * **Loss Function:**
-  $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{PPO}} + c_v \mathcal{L}_{\text{value}} - c_e \mathcal{H}(\pi) + \lambda_{\text{est}}\,\|\hat{\phi}_t - \phi_{\text{true},t}\|_2^2, \qquad \lambda_{\text{est}} = 0.75$$
-* **Zero-Shock Transfer from `model_7800.pt` / `model_28100.pt`:** `adapt_legacy_actor_state_dict` copies pretrained `(512, 256)` weights into `mlp.0.weight[:, :256]` and zero-initializes `mlp.0.weight[:, 256:261] = 0`. During the 40-iteration Critic warmup, the GRU/action-MLP stay frozen while `actor.estimator` warms up on detached $h_t$.
+  $$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{PPO}} + c_v \mathcal{L}_{\text{value}} - c_e \mathcal{H}(\pi) + \lambda_{\text{est}}\,\mathbb{E}\!\left[w \odot (\hat{\phi}_t - \phi_{\text{true},t})^2\right], \qquad \lambda_{\text{est}} = 0.75$$
+  where $w$ assigns `estimator_tc_loss_weight = 2.0` relative weight to the four $t_{c,i}$ entries (normalized to mean weight `1.0`).
+* **Zero-Shock Transfer:** `adapt_legacy_actor_state_dict` supports both `0D -> 8D` (`model_7800.pt` / `model_28100.pt`, zero-initializing `mlp.0.weight[:, 256:264] = 0`) and `5D -> 8D` (`model_34700.pt`, replicating the learned $t_c$ row across 4 feet and splitting its `mlp.0` column by `0.25`). `_optimizer_state_dict_matches` resets incompatible Adam moment buffers safely on shape change.
 
 ## Phase 2 — Non-Planar & Spatially Heterogeneous Terrains
 
@@ -33,8 +34,8 @@ This document captures the complete mathematical, physical, and software enginee
 
 ## Phase 4 — Controlled Non-Obvious Baselines & Journal Metrics (`mean ± std`, 3 seeds)
 
-1. `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` (`ablation/paper-rewards-slopesoft`): Exact L4DC-2026 Eq. 1–3 rewards on our identical `SlopeSoft` terrain, curriculum, and 99-dim Critic.
-2. `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` (`ablation/no-sink-forgiveness`): $d_{\text{sink}} = 0$ + `calf2` penalized, logging Foot-Pulling Instability (vertical force oscillation & stance contact chatter).
+1. `Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2` (`ablation/paper-rewards-slopesoft`): Exact L4DC-2026 Eq. 1–3 rewards on our unified 12-column `Hetero-Journal` terrain, curriculum, and 99-dim Critic.
+2. `Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2` (`ablation/no-sink-forgiveness`): $d_{\text{sink}} = 0$ + `calf2` penalized on the same 12-column `Hetero-Journal` terrain, logging Foot-Pulling Instability (vertical force oscillation & stance contact chatter).
 3. `Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2` (`ablation/no-online-estimator`): Full Phase 2+3 pipeline without the online estimator head or $\mathcal{L}_{\text{est}}$.
 * **Additional Biomechanical Metrics:** Cost of Transport ($\text{CoT}$ with properly aligned `actuator_ids` vs `joint_ids`), Peak Joint Torque ($\text{Nm}$), Landing Impact Force ($\text{N}$), Lateral Cross-Track Drift ($\text{cm}$), Foot-Pulling Force Oscillation ($\text{N}$).
 
@@ -42,5 +43,5 @@ This document captures the complete mathematical, physical, and software enginee
 
 Standalone standard C-MuJoCo (`mujoco.MjModel` / `mujoco.MjData`) evaluation with zero fine-tuning:
 1. Cross-solver matrix: `Newton`, `CG`, `PGS`; `elliptic` vs `pyramidal`; `impratio` `{1.0, 2.5, 5.0}`; perturbed `solimp`; `10–20 ms` observation/action FIFO delay; 2× IMU noise; `dt = 2 ms` substeps.
-2. Mechanical **Compliant Spring-Damper Tiles**: 360 rigid-top (30 x 12 grid, 5.8 m forward coverage) `MjsBody` tiles ($0.22 \times 0.22\text{ m}$, $m = 0.35\text{ kg}$) on 1-DOF normal prismatic joints ($k = 2200\text{ N/m}$, $c = 85\text{ N}\cdot\text{s/m}$) with strictly rigid `solref=(0.018, 1.0)`.
+2. Mechanical **Compliant Spring-Damper Tiles**: 360 rigid-top (30 x 12 grid, 5.8 m forward coverage) `MjsBody` tiles ($0.22 \times 0.22\text{ m}$, $m = 0.35\text{ kg}$) on 1-DOF normal prismatic joints ($k = 2200\text{ N/m}$, $c = 85\text{ N}\cdot\text{s/m}$) with strictly rigid `solref=(0.018, 1.0)`, including `tile_04_split_stiffness_tiles` (Left rigid / Right spring-damper) with multi-episode averaging (`--num-episodes`, default `5`).
 3. Perturbations & live gait switching: `30–60 N` external pushes, `+2..+5 kg` trunk payloads, and continuous 15 s `trot → pace → bound → jump → crawl` switching on `20° Soft`.

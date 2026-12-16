@@ -473,18 +473,25 @@ def test_journal_gap_closures() -> None:
   Phase 5 split mechanical tiles + multi-episode averaging, and Phase 2 aggregator metrics."""
   import ast
 
-  # 1. Zero torch.inference_mode() in the 5 GPU eval scripts
-  gpu_eval_scripts = (
-    "eval_heterogeneous_terrains.py",
-    "eval_estimator_transition.py",
-    "analyze_sinkage.py",
-    "diagnose.py",
-    "evaluate.py",
-  )
-  for name in gpu_eval_scripts:
-    txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
-    assert "torch.inference_mode(" not in txt, f"{name} still uses torch.inference_mode()!"
-    assert "torch.no_grad()" in txt, f"{name} missing torch.no_grad()!"
+  # 1. Zero torch.inference_mode() in ALL evaluation scripts (GPU, CPU sim2sim, and root wrapper)
+  eval_script_paths = [
+    _ROOT / "src" / "contact_rl" / "scripts" / name
+    for name in (
+      "eval_heterogeneous_terrains.py",
+      "eval_estimator_transition.py",
+      "analyze_sinkage.py",
+      "diagnose.py",
+      "evaluate.py",
+      "eval_sim2sim_cpu.py",
+    )
+  ] + [_ROOT / "diagnose_and_render_all.py"]
+  for path in eval_script_paths:
+    txt = path.read_text(encoding="utf-8")
+    assert "torch.inference_mode(" not in txt, f"{path.name} still uses torch.inference_mode()!"
+    if path.name != "diagnose_and_render_all.py":
+      assert "torch.no_grad()" in txt, f"{path.name} missing torch.no_grad()!"
+    else:
+      assert "from contact_rl.scripts.diagnose import" in txt, "diagnose_and_render_all.py must delegate to diagnose.py!"
 
   # 2. Both PaperRewards and NoSinkForgive inherit from unitree_go2_hetero_journal_env_cfg
   env_path = _ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "env_cfgs.py"
@@ -495,14 +502,15 @@ def test_journal_gap_closures() -> None:
   assert "unitree_go2_hetero_journal_env_cfg(play=play)" in fn_map["unitree_go2_ablation_no_sink_forgive_env_cfg"]
   assert "duration_curriculum_init_range = None" in fn_map["unitree_go2_ablation_paper_rewards_env_cfg"]
 
-  # 3. Phase 1 transition script: active masking, smooth blend, and per-foot transition plot
+  # 3. Phase 1 transition script: active masking, smooth blend, w_prev guard, and per-foot transition plot
   est_tr = (_ROOT / "src" / "contact_rl" / "scripts" / "eval_estimator_transition.py").read_text(encoding="utf-8")
   assert "active_pre = ~ep_done" in est_tr
   assert "estimator_per_foot_transition_plot.png" in est_tr
   assert "_piecewise_surface_normal" in est_tr
   assert "est_tc_FL_ms" in est_tr and "per_foot_tc_rmse_ms" in est_tr
+  assert "torch.minimum(w_prev, w_buried)" in est_tr, "eval_estimator_transition.py must gate w_buried by w_prev!"
 
-  # 4. Phase 5 Sim-to-Sim: split mechanical tiles, --num-episodes, and zero-shot left/right tc logging
+  # 4. Phase 5 Sim-to-Sim: split mechanical tiles, --num-episodes, zero-shot left/right tc, safe reset & jitter init
   from contact_rl.scripts.eval_sim2sim_cpu import SPRING_TILE_SPECS, build_arg_parser
 
   split_specs = [s for s in SPRING_TILE_SPECS if s.key == "tile_04_split_stiffness_tiles"]
@@ -511,6 +519,8 @@ def test_journal_gap_closures() -> None:
   assert parsed.num_episodes == 10
   sim_src = (_ROOT / "src" / "contact_rl" / "scripts" / "eval_sim2sim_cpu.py").read_text(encoding="utf-8")
   assert "est_tc_right_minus_left_ms" in sim_src and "run_cpu_spec_multi_episode" in sim_src
+  assert "self._h.zero_()" not in sim_src, "eval_sim2sim_cpu.py must allocate fresh zeros in reset() (no in-place zero_)!"
+  assert "(DEFAULT_Q + dq_init).copy()" in sim_src, "act_sub_queue must match spawn-jittered DEFAULT_Q + dq_init!"
 
   # 5. Aggregator includes Phase 2 hetero metrics when present and omits when absent
   with tempfile.TemporaryDirectory() as tmp:
@@ -540,6 +550,11 @@ def test_journal_gap_closures() -> None:
     txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
     assert "replace(SLOPE_SOFT_TERRAINS_CFG)" in txt, f"{name} must pin SLOPE_SOFT_TERRAINS_CFG!"
     assert 'pop("spatial_foot_compliance", None)' in txt, f"{name} must remove spatial_foot_compliance!"
+
+  # 7. evaluate.py and play.py also auto-match actor config to checkpoint (0D/5D/8D)
+  for name in ("evaluate.py", "play.py"):
+    txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
+    assert "auto_match_actor_cfg_to_checkpoint" in txt, f"{name} missing auto_match_actor_cfg_to_checkpoint!"
 
 
 if __name__ == "__main__":
