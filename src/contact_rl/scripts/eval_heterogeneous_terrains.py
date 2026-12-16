@@ -378,6 +378,15 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
           term.ground_compliance[:, 1] = regime.dmin
           term.ground_dampratio[:] = regime.dampratio
 
+        else:
+          term.foot_compliance[:, :, 0] = 0.020
+          term.foot_compliance[:, :, 1] = 1.00
+          term.foot_compliance[:, :, 2] = 0.90
+          term.foot_compliance[:, :, 3] = 0.023
+          term.ground_compliance[:, 0] = 0.020
+          term.ground_compliance[:, 1] = 0.90
+          term.ground_dampratio[:] = 1.00
+
         env.sim.model.geom_friction[env_grid, geom_grid, 0] = 0.85
 
         gait_idx = GAITS.index(gname)
@@ -411,6 +420,7 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
         )
         env.scene.write_data_to_sim()
         env.sim.forward()
+        env.episode_length_buf[:] = 0
         if regime.is_spatial_compliance:
           update_spatial_foot_compliance(env, None, asset_cfg=foot_asset_cfg, command_name="contact")
         env.sim.sense()
@@ -455,7 +465,7 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
             if regime.is_spatial_compliance:
               update_spatial_foot_compliance(env, None, asset_cfg=foot_asset_cfg, command_name="contact")
 
-            # Optional causal diagnostic override (--oracle-estimator tc_only | full)
+            # Optional causal diagnostic override (--oracle-estimator tc_only | tc_wrong | full)
             if has_estimator and oracle_mode != "none":
               n_true_w = term.effective_support_normal_w()
               yaw = robot.data.heading_w
@@ -463,8 +473,14 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
               nx_b = cy * n_true_w[:, 0] + sy * n_true_w[:, 1]
               ny_b = -sy * n_true_w[:, 0] + cy * n_true_w[:, 1]
               nz_b = n_true_w[:, 2]
-              tc_feet_norm = term.foot_compliance[:, :, 0] / 0.08
+              tc_feet_s = term.foot_compliance[:, :, 0]
               dr_mean = term.foot_compliance[:, :, 1].mean(dim=1)
+              if oracle_mode == "tc_wrong":
+                # Negative control: invert Hard (0.020 s) <-> Soft (0.072 s) and
+                # damping ratio (1.00 <-> 0.85) to test causal sensitivity to sign/value.
+                tc_feet_s = torch.clamp(0.092 - tc_feet_s, min=0.018, max=0.080)
+                dr_mean = torch.clamp(1.85 - dr_mean, min=0.65, max=1.30)
+              tc_feet_norm = tc_feet_s / 0.08
               est_dim = int(getattr(policy, "estimator_dim", 8))
               if est_dim >= 8:
                 phi_oracle = torch.cat(
@@ -480,7 +496,7 @@ def run_hetero_eval(args: argparse.Namespace) -> Path:
                   [nx_b, ny_b, nz_b, tc_feet_norm.mean(dim=1), dr_mean], dim=-1
                 )
               policy.override_phi_hat = phi_oracle  # type: ignore[attr-defined]
-              if oracle_mode == "tc_only":
+              if oracle_mode in ("tc_only", "tc_wrong"):
                 mask = torch.zeros(est_dim, dtype=torch.bool, device=device)
                 mask[3:] = True
                 policy.override_phi_mask = mask.unsqueeze(0)  # type: ignore[attr-defined]
@@ -673,9 +689,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
   p.add_argument("--render-videos", type=lambda x: str(x).lower() not in ("0", "false", "no"), default=True)
   p.add_argument(
     "--oracle-estimator",
-    choices=("none", "tc_only", "full"),
+    choices=("none", "tc_only", "tc_wrong", "full"),
     default="none",
-    help="Diagnostic mode: inject ground-truth compliance (tc_only) or full phi_true (full) into the actor.",
+    help="Diagnostic mode: inject ground-truth compliance (tc_only), inverted wrong compliance negative control (tc_wrong), or full phi_true (full) into the actor.",
   )
   p.add_argument("--device", default=None)
   p.add_argument("--gaits", nargs="*", default=None)

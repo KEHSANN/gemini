@@ -556,6 +556,11 @@ def test_journal_gap_closures() -> None:
     txt = (_ROOT / "src" / "contact_rl" / "scripts" / name).read_text(encoding="utf-8")
     assert "auto_match_actor_cfg_to_checkpoint" in txt, f"{name} missing auto_match_actor_cfg_to_checkpoint!"
 
+  # 8. eval_heterogeneous_terrains.py supports tc_wrong negative-control oracle arm
+  from contact_rl.scripts.eval_heterogeneous_terrains import build_arg_parser as hetero_parser
+
+  assert hetero_parser().parse_args(["--oracle-estimator", "tc_wrong"]).oracle_estimator == "tc_wrong"
+
 
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
