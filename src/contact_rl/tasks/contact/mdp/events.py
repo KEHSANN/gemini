@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Sequence
 
 import torch
@@ -43,6 +44,7 @@ def reset_root_state_on_terrain(
   pose_range: dict[str, tuple[float, float]],
   velocity_range: dict[str, tuple[float, float]] | None = None,
   command_name: str = "contact",
+  split_straddle_prob: float = 0.0,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
   """Reset robot root state on flat OR sloped terrain up to 20 degrees.
@@ -77,6 +79,25 @@ def reset_root_state_on_terrain(
     term = env.command_manager.get_term(command_name)
     if isinstance(term, ContactGoalCommand):
       term.refresh_env_origins(env_ids)
+      ids_long = env_ids.to(device=env.device, dtype=torch.long)
+      if split_straddle_prob > 0.0 and hasattr(term, "env_patch_type"):
+        # On Split-Stiffness patches (ptype == 2), spawn directly straddling the
+        # y_local = 0 stiffness seam (50% +X, 50% -X within +-0.35 rad) so both
+        # Left-Hard/Right-Soft and Left-Soft/Right-Hard orientations are seen.
+        is_split = term.env_patch_type[ids_long] == 2
+        straddle = is_split & (
+          torch.rand(len(env_ids), device=env.device) < float(split_straddle_prob)
+        )
+        if torch.any(straddle):
+          s_loc = torch.nonzero(straddle, as_tuple=False).squeeze(-1)
+          oy = env.scene.env_origins[ids_long[s_loc], 1]
+          positions[s_loc, 1] = oy + (
+            torch.rand(len(s_loc), device=env.device) * 0.16 - 0.08
+          )
+          flip = (torch.rand(len(s_loc), device=env.device) < 0.5).float() * math.pi
+          pose_samples[s_loc, 5] = flip + (
+            torch.rand(len(s_loc), device=env.device) * 0.70 - 0.35
+          )
       normals = term.surface_normal_at(positions[:, :2], env_ids)
       nz = torch.clamp(normals[:, 2], min=0.75)
       h0 = root_states[:, 2] + pose_samples[:, 2]
@@ -182,6 +203,7 @@ def randomize_ground_compliance(
   min_level_scale: float = 0.35,
   undulating_soft_prob: float | None = None,
   undulating_min_level_scale: float | None = None,
+  independent_foot_soft_prob: float = 0.0,
   command_name: str = "contact",
 ) -> None:
   """Randomize MuJoCo foot-ground contact impedance (``geom_solref`` and
@@ -270,21 +292,52 @@ def randomize_ground_compliance(
   dmin = torch.where(is_soft, dm_soft, dm_hard)
   width = torch.where(is_soft, w_soft, w_hard)
 
+  n_geoms = len(geom_indices)
+  tc_4 = tc.unsqueeze(-1).expand(-1, n_geoms).clone()
+  dr_4 = dratio.unsqueeze(-1).expand(-1, n_geoms).clone()
+  dm_4 = dmin.unsqueeze(-1).expand(-1, n_geoms).clone()
+  w_4 = width.unsqueeze(-1).expand(-1, n_geoms).clone()
+
+  # Sample independent non-trivial per-foot compliance masks on a fraction of
+  # planar columns (ptype == 0) so the 8D estimator sees all 14 asymmetric soft/hard
+  # foot patterns (1-soft, L/R, F/H, diagonal, 3-soft) on flat & 20-deg slopes
+  # without diluting uniform Undulating 20-deg Soft (ptype == 1) exposure.
+  if independent_foot_soft_prob > 0.0 and n_geoms == 4:
+    ids_long = env_ids.to(dtype=torch.long)
+    is_indep = torch.rand(n, device=dev) < float(independent_foot_soft_prob)
+    if term is not None and hasattr(term, "env_patch_type"):
+      is_indep = is_indep & (term.env_patch_type[ids_long] == 0)
+    if torch.any(is_indep):
+      ind_ids = torch.nonzero(is_indep, as_tuple=False).squeeze(-1)
+      codes = torch.randint(1, 15, (len(ind_ids), 1), device=dev)
+      bits = torch.tensor([[1, 2, 4, 8]], device=dev)
+      f_soft = (codes & bits) > 0  # [m, 4]: at least 1 soft and 1 hard foot
+      tc_4[ind_ids] = torch.where(f_soft, tc_soft[ind_ids, None], tc_hard[ind_ids, None])
+      dr_4[ind_ids] = torch.where(f_soft, dr_soft[ind_ids, None], dr_hard[ind_ids, None])
+      dm_4[ind_ids] = torch.where(f_soft, dm_soft[ind_ids, None], dm_hard[ind_ids, None])
+      w_4[ind_ids] = torch.where(f_soft, w_soft[ind_ids, None], w_hard[ind_ids, None])
+
   env_grid, geom_grid = torch.meshgrid(env_ids, geom_indices, indexing="ij")
-  env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc.unsqueeze(-1).expand(-1, len(geom_indices))
-  env.sim.model.geom_solref[env_grid, geom_grid, 1] = dratio.unsqueeze(-1).expand(-1, len(geom_indices))
-  env.sim.model.geom_solimp[env_grid, geom_grid, 0] = dmin.unsqueeze(-1).expand(-1, len(geom_indices))
+  env.sim.model.geom_solref[env_grid, geom_grid, 0] = tc_4
+  env.sim.model.geom_solref[env_grid, geom_grid, 1] = dr_4
+  env.sim.model.geom_solimp[env_grid, geom_grid, 0] = dm_4
   env.sim.model.geom_solimp[env_grid, geom_grid, 1] = 0.95
-  env.sim.model.geom_solimp[env_grid, geom_grid, 2] = width.unsqueeze(-1).expand(-1, len(geom_indices))
+  env.sim.model.geom_solimp[env_grid, geom_grid, 2] = w_4
 
   if term is not None:
-    term.ground_compliance[env_ids, 0] = tc
-    term.ground_compliance[env_ids, 1] = dmin
+    term.ground_compliance[env_ids, 0] = tc_4.mean(dim=1)
+    term.ground_compliance[env_ids, 1] = dm_4.mean(dim=1)
     if hasattr(term, "ground_dampratio"):
-      term.ground_dampratio[env_ids] = dratio
+      term.ground_dampratio[env_ids] = dr_4.mean(dim=1)
     if hasattr(term, "foot_compliance"):
-      fc = torch.stack([tc, dratio, dmin, width], dim=-1).unsqueeze(1).expand(-1, 4, -1)
-      term.foot_compliance[env_ids] = fc
+      if n_geoms == 4:
+        term.foot_compliance[env_ids] = torch.stack([tc_4, dr_4, dm_4, w_4], dim=-1)
+      else:
+        fc = torch.stack(
+          [tc_4.mean(dim=1), dr_4.mean(dim=1), dm_4.mean(dim=1), w_4.mean(dim=1)],
+          dim=-1,
+        ).unsqueeze(1).expand(-1, 4, -1)
+        term.foot_compliance[env_ids] = fc
 
 
 @requires_model_fields("geom_solref", "geom_solimp")
@@ -371,13 +424,21 @@ def update_spatial_foot_compliance(
   w_soft = torch.clamp(0.5 + signed_soft / (2.0 * bw), 0.0, 1.0)
 
   # Guard against stiffness explosion if a sunken foot slides across a Soft->Hard boundary:
-  # preserve compliance proportionally to current downward penetration while buried.
+  # gate by previous per-foot compliance w_prev so an already-soft foot stays soft while
+  # buried, whereas a rigid Hard foot never spontaneously softens on hard landings.
+  # Freshly reset envs (episode_length_buf == 0) immediately use exact spatial w_soft.
   z_surf = term.surface_height_at(foot_pos[..., :2], s_ids_long)
   pen = (z_surf + float(foot_radius_m)) - foot_pos[..., 2]
   buried_span = max(float(buried_full_m) - float(buried_thresh_m), 1e-4)
   w_buried = torch.clamp((pen - float(buried_thresh_m)) / buried_span, 0.0, 1.0)
+  tc_span = max(float(soft_tc) - float(hard_tc), 1e-4)
+  w_prev = torch.clamp((term.foot_compliance[s_ids_long, :, 0] - hard_tc) / tc_span, 0.0, 1.0)
+  ep_len_buf = getattr(env, "episode_length_buf", None)
+  if ep_len_buf is not None:
+    is_fresh_reset = (ep_len_buf[s_ids_long] == 0).unsqueeze(-1)
+    w_prev = torch.where(is_fresh_reset, w_soft, w_prev)
   w_eff = torch.nan_to_num(
-    torch.maximum(w_soft, w_buried), nan=0.5, posinf=1.0, neginf=0.0
+    torch.maximum(w_soft, torch.minimum(w_prev, w_buried)), nan=0.5, posinf=1.0, neginf=0.0
   )
 
   tc = hard_tc + w_eff * (soft_tc - hard_tc)

@@ -562,6 +562,62 @@ def test_journal_gap_closures() -> None:
   assert hetero_parser().parse_args(["--oracle-estimator", "tc_wrong"]).oracle_estimator == "tc_wrong"
 
 
+def test_step2_per_foot_separation_and_5d_ablation() -> None:
+  """Verify Step 2 asymmetric per-foot training diversity, L_diff math, w_prev guard
+  in events.py, and controlled 5D ablation task registration (pure Python + NumPy)."""
+  import ast
+
+  # 1. All 14 non-constant 4-bit masks (1..14) have 1..3 soft feet (strictly asymmetric)
+  codes = np.arange(1, 15)[:, None]
+  bits = np.array([[1, 2, 4, 8]])
+  masks = (codes & bits) > 0
+  sums = masks.sum(axis=1)
+  assert masks.shape == (14, 4) and np.all((sums >= 1) & (sums <= 3))
+  assert int((sums == 1).sum()) == 4 and int((sums == 2).sum()) == 6 and int((sums == 3).sum()) == 4
+
+  # 2. L_diff math: 0 when uniform or exact, 0.105625 when collapsed on 20/72 ms split
+  def l_diff(tc_hat: np.ndarray, tc_true: np.ndarray) -> float:
+    hc = tc_hat - tc_hat.mean(axis=-1, keepdims=True)
+    tc = tc_true - tc_true.mean(axis=-1, keepdims=True)
+    return float(np.mean((hc - tc) ** 2))
+
+  split_true = np.array([0.020, 0.072, 0.020, 0.072]) / 0.08
+  collapsed = np.full(4, 0.046 / 0.08)
+  unif_true = np.full(4, 0.072 / 0.08)
+  assert abs(l_diff(unif_true, unif_true)) < 1e-12
+  assert abs(l_diff(split_true, split_true)) < 1e-12
+  assert abs(l_diff(collapsed, unif_true)) < 1e-12
+  assert abs(l_diff(collapsed, split_true) - 0.325 ** 2) < 1e-12
+
+  # 3. events.py: split_straddle_prob, independent_foot_soft_prob (ptype == 0 only), w_prev + fresh reset
+  ev_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "mdp" / "events.py").read_text(encoding="utf-8")
+  assert "split_straddle_prob: float = 0.0" in ev_src
+  assert "independent_foot_soft_prob: float = 0.0" in ev_src
+  assert "env_patch_type[ids_long] == 0" in ev_src
+  assert "torch.minimum(w_prev, w_buried)" in ev_src
+  assert "is_fresh_reset = (ep_len_buf[s_ids_long] == 0)" in ev_src
+
+  # 4. env_cfgs.py: split_straddle_prob & independent_foot_soft_prob gated strictly by `if not play:`
+  env_path = _ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "env_cfgs.py"
+  env_src = env_path.read_text(encoding="utf-8")
+  tree = ast.parse(env_src, filename=str(env_path))
+  fn_map = {n.name: ast.get_source_segment(env_src, n) or "" for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+  het_fn = fn_map["unitree_go2_hetero_journal_env_cfg"]
+  assert 'if not play:\n        extra_params["independent_foot_soft_prob"] = 0.35' in het_fn
+  assert 'if not play and "reset_base" in cfg.events:' in het_fn
+  assert '"split_straddle_prob": 0.70' in het_fn
+
+  # 5. estimator_ppo.py + rl_cfg.py + go2/__init__.py: L_diff, 8D->5D projection, and 5D ablation task
+  est_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "rl" / "estimator_ppo.py").read_text(encoding="utf-8")
+  assert "estimator_tc_diff_loss_weight: float = 0.0" in est_src
+  assert "LEGACY_ESTIMATOR_DIM" in est_src and "phi_true[..., 3:7].mean(dim=-1, keepdim=True)" in est_src
+  assert "estimator_tc_spread_ms" in est_src
+  init_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "__init__.py").read_text(encoding="utf-8")
+  assert "Mjlab-Contact-Ablation-5DEstimator-Unitree-Go2" in init_src
+  assert "estimator_dim=5" in init_src
+  assert "estimator_tc_diff_loss_weight=3.0" in init_src
+
+
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
   test_dynamic_sinkage_formula_bounds_and_scaling()
@@ -576,4 +632,5 @@ if __name__ == "__main__":
   test_nan_defense_in_depth_configured()
   test_per_foot_8d_estimator_and_undulating_soft_fixes()
   test_journal_gap_closures()
+  test_step2_per_foot_separation_and_5d_ablation()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")

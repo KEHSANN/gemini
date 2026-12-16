@@ -58,15 +58,18 @@ class RslRlEstimatorPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   class_name: str = "contact_rl.tasks.contact.rl.estimator_ppo:EstimatorPPO"
   estimator_loss_coef: float = 0.75
   estimator_tc_loss_weight: float = 2.0
+  estimator_tc_diff_loss_weight: float = 0.0
   estimator_target_group: str = "estimator_target"
 
 
 def unitree_go2_ppo_runner_cfg(
   improved: bool = False,
   use_estimator: bool = False,
+  estimator_dim: int = 8,
   inject_estimate_into_actor: bool = True,
   estimator_loss_coef: float = 0.75,
   estimator_tc_loss_weight: float = 2.0,
+  estimator_tc_diff_loss_weight: float = 0.0,
   experiment_name: str | None = None,
 ) -> RslRlOnPolicyRunnerCfg:
   """PPO runner cfg with running observation normalisation and fast schedule.
@@ -85,7 +88,7 @@ def unitree_go2_ppo_runner_cfg(
       rnn_type="gru",
       rnn_hidden_dim=256,
       rnn_num_layers=1,
-      estimator_dim=8,
+      estimator_dim=int(estimator_dim),
       estimator_hidden_dims=(64,),
       inject_estimate_into_actor=inject_estimate_into_actor,
       distribution_cfg={
@@ -110,6 +113,7 @@ def unitree_go2_ppo_runner_cfg(
       normalize_advantage_per_mini_batch=True,
       estimator_loss_coef=estimator_loss_coef,
       estimator_tc_loss_weight=estimator_tc_loss_weight,
+      estimator_tc_diff_loss_weight=estimator_tc_diff_loss_weight,
       estimator_target_group="estimator_target",
     )
   else:

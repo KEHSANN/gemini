@@ -269,11 +269,18 @@ class ContactOnPolicyRunner(MjlabOnPolicyRunner):
       "training/value_loss": float(loss.get("value", float("nan"))),
       "training/surrogate_loss": float(loss.get("surrogate", float("nan"))),
       "training/estimator_loss": float(loss.get("estimator", float("nan"))),
+      "training/estimator_tc_diff_loss": float(loss.get("estimator_tc_diff", float("nan"))),
       "training/estimator_slope_rmse_deg": float(
         loss.get("estimator_slope_rmse_deg", float("nan"))
       ),
       "training/estimator_tc_rmse_ms": float(
         loss.get("estimator_tc_rmse_ms", float("nan"))
+      ),
+      "training/estimator_tc_mean_rmse_ms": float(
+        loss.get("estimator_tc_mean_rmse_ms", float("nan"))
+      ),
+      "training/estimator_tc_spread_ms": float(
+        loss.get("estimator_tc_spread_ms", float("nan"))
       ),
     }
     r = self._mean_reward()

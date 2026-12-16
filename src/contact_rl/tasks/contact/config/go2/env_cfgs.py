@@ -327,18 +327,29 @@ def unitree_go2_hetero_journal_env_cfg(
     max_init_terrain_level=None if play else 3,
   )
   # Boost soft-ground sampling & compliance depth specifically on undulating
-  # sinusoidal columns (ptype == 1) so Undulating 20° Soft receives ample exposure.
+  # sinusoidal columns (ptype == 1) so Undulating 20° Soft receives ample exposure,
+  # and enable independent per-foot compliance randomization on 35% of planar
+  # resets (ptype == 0) + 70% seam-straddling spawn on Split-Stiffness (ptype == 2)
+  # during training so the 8D estimator genuinely breaks mean-collapse.
   for ev_name in ("ground_compliance_startup", "ground_compliance_reset"):
     if ev_name in cfg.events:
       ev = cfg.events[ev_name]
+      extra_params = {
+        "undulating_soft_prob": 0.65,
+        "undulating_min_level_scale": 0.60,
+      }
+      if not play:
+        extra_params["independent_foot_soft_prob"] = 0.35
       cfg.events[ev_name] = replace(
         ev,
-        params={
-          **dict(ev.params),
-          "undulating_soft_prob": 0.65,
-          "undulating_min_level_scale": 0.60,
-        },
+        params={**dict(ev.params), **extra_params},
       )
+  if not play and "reset_base" in cfg.events:
+    rb = cfg.events["reset_base"]
+    cfg.events["reset_base"] = replace(
+      rb,
+      params={**dict(rb.params), "split_straddle_prob": 0.70},
+    )
   cfg.events["spatial_foot_compliance"] = EventTermCfg(
     mode="step",
     func=mdp.update_spatial_foot_compliance,

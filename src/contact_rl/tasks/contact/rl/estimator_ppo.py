@@ -563,12 +563,14 @@ class EstimatorPPO(PPO):
     *args: Any,
     estimator_loss_coef: float = 0.75,
     estimator_tc_loss_weight: float = 2.0,
+    estimator_tc_diff_loss_weight: float = 0.0,
     estimator_target_group: str = "estimator_target",
     **kwargs: Any,
   ) -> None:
     super().__init__(*args, **kwargs)
     self.estimator_loss_coef = float(estimator_loss_coef)
     self.estimator_tc_loss_weight = float(estimator_tc_loss_weight)
+    self.estimator_tc_diff_loss_weight = float(estimator_tc_diff_loss_weight)
     self.estimator_target_group = str(estimator_target_group)
     self._last_load_adapted: bool = False
     self._last_load_optimizer_reset: bool = False
@@ -645,8 +647,11 @@ class EstimatorPPO(PPO):
     mean_rnd_loss = 0.0 if self.rnd else None
     mean_symmetry_loss = 0.0 if self.symmetry else None
     mean_estimator_loss = 0.0
+    mean_est_diff_loss = 0.0
     mean_slope_rmse_deg = 0.0
     mean_tc_rmse_ms = 0.0
+    mean_tc_mean_rmse_ms = 0.0
+    mean_tc_spread_ms = 0.0
     est_batches = 0
 
     if self.actor.is_recurrent or self.critic.is_recurrent:
@@ -769,18 +774,48 @@ class EstimatorPPO(PPO):
           phi_true = unpad_trajectories(raw_target, batch.masks)
         else:
           phi_true = raw_target
+        # Project 8D per-foot target down to 5D scalar-mean target when training
+        # the controlled 5D ablation (Mjlab-Contact-Ablation-5DEstimator-Unitree-Go2).
+        if (
+          int(phi_hat.shape[-1]) == LEGACY_ESTIMATOR_DIM
+          and int(phi_true.shape[-1]) >= ESTIMATOR_DIM
+        ):
+          phi_true = torch.cat(
+            [
+              phi_true[..., 0:3],
+              phi_true[..., 3:7].mean(dim=-1, keepdim=True),
+              phi_true[..., 7:8],
+            ],
+            dim=-1,
+          )
         # Align shapes if augmented or single-step squeezed
         if phi_hat.shape != phi_true.shape:
           phi_hat = phi_hat.reshape_as(phi_true)
+        phi_true_det = phi_true.detach()
         dim_w = self._estimator_dim_weights(
           int(phi_hat.shape[-1]), phi_hat.device, phi_hat.dtype
         )
-        est_loss = ((phi_hat - phi_true.detach()).pow(2) * dim_w).mean()
+        est_loss = ((phi_hat - phi_true_det).pow(2) * dim_w).mean()
+        est_diff_val = 0.0
+        if (
+          self.estimator_tc_diff_loss_weight > 0.0
+          and int(phi_hat.shape[-1]) >= ESTIMATOR_DIM
+        ):
+          # Centered inter-foot differential loss: strictly 0 when all 4 feet share
+          # identical compliance, strongly penalizes mean-collapse when feet differ.
+          tc_hat = phi_hat[..., 3:7]
+          tc_true = phi_true_det[..., 3:7]
+          est_diff_loss = (
+            (tc_hat - tc_hat.mean(dim=-1, keepdim=True))
+            - (tc_true - tc_true.mean(dim=-1, keepdim=True))
+          ).pow(2).mean()
+          est_loss = est_loss + self.estimator_tc_diff_loss_weight * est_diff_loss
+          est_diff_val = float(est_diff_loss.item())
         loss = loss + self.estimator_loss_coef * est_loss
 
         with torch.no_grad():
           pred_phys = unscale_phi_hat(phi_hat)
-          true_phys = unscale_phi_hat(phi_true)
+          true_phys = unscale_phi_hat(phi_true_det)
           slope_rmse = torch.sqrt(
             F.mse_loss(pred_phys["slope_deg"], true_phys["slope_deg"])
           ).item()
@@ -792,9 +827,21 @@ class EstimatorPPO(PPO):
               )
             ).item()
           )
+          tc_mean_rmse_ms = (
+            1000.0
+            * torch.sqrt(
+              F.mse_loss(pred_phys["timeconst_s"], true_phys["timeconst_s"])
+            ).item()
+          )
+          tc_spread_ms = (
+            1000.0 * pred_phys["foot_timeconst_s"].std(dim=-1, unbiased=False).mean().item()
+          )
           mean_estimator_loss += float(est_loss.item())
+          mean_est_diff_loss += est_diff_val
           mean_slope_rmse_deg += float(slope_rmse)
           mean_tc_rmse_ms += float(tc_rmse_ms)
+          mean_tc_mean_rmse_ms += float(tc_mean_rmse_ms)
+          mean_tc_spread_ms += float(tc_spread_ms)
           est_batches += 1
 
       # Symmetry loss (preserved from upstream rsl_rl 5.0.1)
@@ -869,8 +916,11 @@ class EstimatorPPO(PPO):
     }
     if est_batches > 0:
       loss_dict["estimator"] = mean_estimator_loss / est_batches
+      loss_dict["estimator_tc_diff"] = mean_est_diff_loss / est_batches
       loss_dict["estimator_slope_rmse_deg"] = mean_slope_rmse_deg / est_batches
       loss_dict["estimator_tc_rmse_ms"] = mean_tc_rmse_ms / est_batches
+      loss_dict["estimator_tc_mean_rmse_ms"] = mean_tc_mean_rmse_ms / est_batches
+      loss_dict["estimator_tc_spread_ms"] = mean_tc_spread_ms / est_batches
     if self.rnd and mean_rnd_loss is not None:
       loss_dict["rnd"] = mean_rnd_loss
     if self.symmetry and mean_symmetry_loss is not None:

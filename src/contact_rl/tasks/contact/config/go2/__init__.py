@@ -8,6 +8,7 @@
 * ``Mjlab-Contact-Ablation-PaperRewards-Unitree-Go2`` -- Phase 4 Baseline 1 (Paper Rewards + Our Curriculum & Critic).
 * ``Mjlab-Contact-Ablation-NoSinkForgive-Unitree-Go2`` -- Phase 4 Baseline 2 (w/o d_sink & calf2 exemption).
 * ``Mjlab-Contact-Ablation-NoEstimator-Unitree-Go2``   -- Phase 4 Baseline 3 (Heterogeneous w/o Online Estimator).
+* ``Mjlab-Contact-Ablation-5DEstimator-Unitree-Go2``   -- Phase 4 Baseline 4 (Heterogeneous w/ 5D scalar-mean Estimator vs 8D per-foot).
 """
 
 from mjlab.tasks.registry import register_mjlab_task
@@ -66,8 +67,10 @@ register_mjlab_task(
   play_env_cfg=unitree_go2_hetero_journal_env_cfg(play=True),
   rl_cfg=unitree_go2_ppo_runner_cfg(
     use_estimator=True,
+    estimator_dim=8,
     inject_estimate_into_actor=True,
     estimator_loss_coef=0.75,
+    estimator_tc_diff_loss_weight=3.0,
     experiment_name="go2_contact_hetero_journal",
   ),
   runner_cls=ContactOnPolicyRunner,
@@ -87,8 +90,10 @@ register_mjlab_task(
   play_env_cfg=unitree_go2_ablation_no_sink_forgive_env_cfg(play=True),
   rl_cfg=unitree_go2_ppo_runner_cfg(
     use_estimator=True,
+    estimator_dim=8,
     inject_estimate_into_actor=True,
     estimator_loss_coef=0.75,
+    estimator_tc_diff_loss_weight=3.0,
     experiment_name="go2_ablation_no_sink_forgive",
   ),
   runner_cls=ContactOnPolicyRunner,
@@ -101,6 +106,21 @@ register_mjlab_task(
   rl_cfg=unitree_go2_ppo_runner_cfg(
     use_estimator=False,
     experiment_name="go2_ablation_no_estimator",
+  ),
+  runner_cls=ContactOnPolicyRunner,
+)
+
+register_mjlab_task(
+  task_id="Mjlab-Contact-Ablation-5DEstimator-Unitree-Go2",
+  env_cfg=unitree_go2_hetero_journal_env_cfg(),
+  play_env_cfg=unitree_go2_hetero_journal_env_cfg(play=True),
+  rl_cfg=unitree_go2_ppo_runner_cfg(
+    use_estimator=True,
+    estimator_dim=5,
+    inject_estimate_into_actor=True,
+    estimator_loss_coef=0.75,
+    estimator_tc_diff_loss_weight=0.0,
+    experiment_name="go2_ablation_5d_estimator",
   ),
   runner_cls=ContactOnPolicyRunner,
 )
