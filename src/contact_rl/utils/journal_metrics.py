@@ -48,6 +48,8 @@ class JournalMetricsTracker:
   def reset(self) -> None:
     n, dev = self.num_envs, self.device
     self.mech_energy_j = torch.zeros(n, device=dev)
+    self.active_time_s = torch.zeros(n, device=dev)
+    self.path_dist_m = torch.zeros(n, device=dev)
     self.peak_torque_nm = torch.zeros(n, device=dev)
     self.landing_impact_sum_n = torch.zeros(n, device=dev)
     self.landing_impact_cnt = torch.zeros(n, device=dev)
@@ -67,6 +69,7 @@ class JournalMetricsTracker:
     self._prev_fz = torch.zeros((n, 4), device=dev)
     self._has_prev = False
     self._start_xy = self.robot.data.root_link_pos_w[:, :2].clone()
+    self._prev_xy = self._start_xy.clone()
 
   def update(
     self,
@@ -76,15 +79,26 @@ class JournalMetricsTracker:
     foot_err_m: torch.Tensor,
     ref_xy: torch.Tensor,
     travel_dir: torch.Tensor,
+    dones: torch.Tensor | None = None,
   ) -> None:
     """Accumulate one control step of biomechanical metrics for active envs."""
     a = active_mask.float()  # [N]
 
-    # 1. Mechanical power & Cost of Transport (positive mechanical work)
+    # 1. Mechanical power, active time & travelled XY path length
     tau = self.robot.data.actuator_force[:, self.actuator_ids]  # [N, 12]
     qd = self.robot.data.joint_vel[:, self.joint_ids]  # [N, 12]
     power_pos = torch.clamp(tau * qd, min=0.0).sum(dim=-1)  # [N] Watts
     self.mech_energy_j += a * power_pos * self.step_dt
+    self.active_time_s += a * self.step_dt
+
+    cur_xy = self.robot.data.root_link_pos_w[:, :2]
+    step_d = torch.norm(cur_xy - self._prev_xy, dim=-1)
+    # Exclude auto-reset teleport jumps on terminal steps (dones or >0.20 m/step)
+    valid_step = active_mask & torch.isfinite(step_d) & (step_d <= 0.20)
+    if dones is not None:
+      valid_step = valid_step & (~dones.bool())
+    self.path_dist_m += torch.where(valid_step, step_d, torch.zeros_like(step_d))
+    self._prev_xy = cur_xy.clone()
 
     # 2. Peak absolute joint torque (Nm)
     step_peak_tau = torch.abs(tau).max(dim=-1).values
@@ -141,12 +155,43 @@ class JournalMetricsTracker:
     self.lat_drift_sq_sum += a * torch.square(lat_err)
     self.lat_drift_steps += a
 
-  def summarize_slice(self, sl: slice) -> dict[str, float]:
-    """Return pooled mean biomechanical metrics for environment slice ``sl``."""
-    dist_xy = torch.norm(
-      self.robot.data.root_link_pos_w[sl, :2] - self._start_xy[sl], dim=-1
+  def summarize_slice(
+    self,
+    sl: slice,
+    cot_mask: torch.Tensor | None = None,
+  ) -> dict[str, float]:
+    """Return pooled biomechanical metrics for environment slice ``sl``.
+
+    Cost of Transport (``cot``) is pooled as
+    ``sum(mech_energy_j) / (robot_weight_n * sum(path_dist_m))`` over environments
+    selected by ``cot_mask`` (all envs in ``sl`` when ``cot_mask is None``), avoiding
+    ratio explosion on stationary/near-stationary commands and teleport bias after
+    auto-resets. ``mean_mech_power_w`` reports mean positive mechanical power (W)
+    across all envs in ``sl``.
+    """
+    e_sl = self.mech_energy_j[sl]
+    d_sl = self.path_dist_m[sl]
+    t_sl = self.active_time_s[sl]
+    if cot_mask is not None:
+      m = cot_mask[sl] if cot_mask.shape[0] == self.num_envs else cot_mask
+      m = m.bool()
+      e_cot = e_sl[m]
+      d_cot = d_sl[m]
+    else:
+      e_cot = e_sl
+      d_cot = d_sl
+    total_e_cot = float(e_cot.sum().item()) if e_cot.numel() > 0 else 0.0
+    total_d_cot = float(d_cot.sum().item()) if d_cot.numel() > 0 else 0.0
+    cot_pooled = (
+      total_e_cot / (self.robot_weight_n * total_d_cot)
+      if total_d_cot > 0.05
+      else float("nan")
     )
-    cot_vec = self.mech_energy_j[sl] / (self.robot_weight_n * torch.clamp(dist_xy, min=0.05))
+    mean_power_w = (
+      float(e_sl.sum().item()) / max(float(t_sl.sum().item()), 1e-4)
+      if e_sl.numel() > 0
+      else 0.0
+    )
     peak_tau = self.peak_torque_nm[sl]
 
     td_cnt = self.landing_impact_cnt[sl]
@@ -166,7 +211,8 @@ class JournalMetricsTracker:
     hold_err_cm = 100.0 * self.hold_err_sum[sl] / torch.clamp(self.hold_err_cnt[sl], min=1.0)
 
     return {
-      "cot": round(float(cot_vec.mean().item()), 3),
+      "cot": round(cot_pooled, 3) if cot_pooled == cot_pooled else float("nan"),
+      "mean_mech_power_w": round(mean_power_w, 2),
       "peak_torque_nm": round(float(peak_tau.mean().item()), 2),
       "landing_impact_force_n": round(float(mean_impact.mean().item()), 2),
       "peak_impact_force_n": round(float(self.peak_impact_n[sl].mean().item()), 2),

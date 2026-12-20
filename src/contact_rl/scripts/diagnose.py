@@ -1149,6 +1149,7 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
               foot_err_m=dist_3d,
               ref_xy=pl.ref_xy,
               travel_dir=travel_dir,
+              dones=dones,
             )
 
             sum_track += active.float() * dist_3d.mean(dim=1)
@@ -1269,7 +1270,13 @@ def run_diagnostics(args: argparse.Namespace) -> Path:
         top_blocker, top_b_val = max(blockers, key=lambda x: x[1])
         blocker_str = "None (Promotes!)" if prom_pct >= 85.0 or top_b_val < 5.0 else f"{top_blocker} ({top_b_val:.0f}%)"
 
-        jm_summary = journal_metrics.summarize_slice(nom_slice)
+        # Pool CoT strictly over moving commands (speed_cmd >= 0.15 m/s) so
+        # stationary/near-stationary Fig. 7 grid cells never blow up the ratio;
+        # also record canonical forward-walk CoT (env 0) separately.
+        moving_cot_mask = speed_cmd >= 0.15
+        jm_summary = journal_metrics.summarize_slice(nom_slice, cot_mask=moving_cot_mask)
+        jm_env0 = journal_metrics.summarize_slice(slice(0, 1))
+        jm_summary["cot_canonical_env0"] = jm_env0["cot"]
         row_dict = {
           "condition_key": cond.key,
           "condition_title": cond.title,

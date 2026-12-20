@@ -618,6 +618,34 @@ def test_step2_per_foot_separation_and_5d_ablation() -> None:
   assert "estimator_tc_diff_loss_weight=3.0" in init_src
 
 
+def test_pooled_cot_aggregation_and_stationary_exclusion() -> None:
+  """Verify JournalMetricsTracker uses pooled sum(E)/(W*sum(path_dist)) over
+  moving envs (speed >= 0.15 m/s) and ignores stationary / teleport outliers."""
+  jm_src = (_ROOT / "src" / "contact_rl" / "utils" / "journal_metrics.py").read_text(encoding="utf-8")
+  assert "self.path_dist_m" in jm_src
+  assert "cot_mask: torch.Tensor | None = None" in jm_src
+  assert "total_e_cot / (self.robot_weight_n * total_d_cot)" in jm_src
+  assert "mean_mech_power_w" in jm_src
+  assert "step_d <= 0.20" in jm_src
+
+  diag_src = (_ROOT / "src" / "contact_rl" / "scripts" / "diagnose.py").read_text(encoding="utf-8")
+  assert "moving_cot_mask = speed_cmd >= 0.15" in diag_src
+  assert "cot_mask=moving_cot_mask" in diag_src
+  assert "cot_canonical_env0" in diag_src
+
+  # Pure-NumPy check: stationary cell (0.0 m dist, 400 J) blows up old mean-of-ratios
+  # (> 200), whereas pooled CoT over moving cells (speed >= 0.15) stays exact (~1.34).
+  weight_n = 149.17
+  energies = np.array([400.0, 400.0, 400.0, 400.0])  # [stationary, moving1, moving2, moving3]
+  dists = np.array([0.001, 2.0, 2.0, 2.0])
+  speeds = np.array([0.0, 0.25, 0.30, 0.35])
+  old_ratio_mean = float(np.mean(energies / (weight_n * np.maximum(dists, 0.05))))
+  assert old_ratio_mean > 14.0
+  mv = speeds >= 0.15
+  pooled_cot = float(energies[mv].sum() / (weight_n * dists[mv].sum()))
+  assert abs(pooled_cot - (400.0 / (weight_n * 2.0))) < 1e-9
+
+
 if __name__ == "__main__":
   test_sinusoidal_wave_height_and_normal_orthogonality()
   test_dynamic_sinkage_formula_bounds_and_scaling()
@@ -633,4 +661,5 @@ if __name__ == "__main__":
   test_per_foot_8d_estimator_and_undulating_soft_fixes()
   test_journal_gap_closures()
   test_step2_per_foot_separation_and_5d_ablation()
+  test_pooled_cot_aggregation_and_stationary_exclusion()
   print("ALL PURE-PYTHON JOURNAL UPGRADE CHECKS PASSED")
