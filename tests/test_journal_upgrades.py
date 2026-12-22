@@ -597,17 +597,19 @@ def test_step2_per_foot_separation_and_5d_ablation() -> None:
   assert "torch.minimum(w_prev, w_buried)" in ev_src
   assert "is_fresh_reset = (ep_len_buf[s_ids_long] == 0)" in ev_src
 
-  # 4. env_cfgs.py: split_straddle_prob & independent_foot_soft_prob gated strictly by `if not play:`
+  # 4. env_cfgs.py: rejected Step 2 defaults disabled in unitree_go2_hetero_journal_env_cfg
+  #    (kept opt-in at 0.0 in events.py so Phase 4 matches hero best_37100.pt cleanly)
   env_path = _ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "env_cfgs.py"
   env_src = env_path.read_text(encoding="utf-8")
   tree = ast.parse(env_src, filename=str(env_path))
   fn_map = {n.name: ast.get_source_segment(env_src, n) or "" for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
   het_fn = fn_map["unitree_go2_hetero_journal_env_cfg"]
-  assert 'if not play:\n        extra_params["independent_foot_soft_prob"] = 0.35' in het_fn
-  assert 'if not play and "reset_base" in cfg.events:' in het_fn
-  assert '"split_straddle_prob": 0.70' in het_fn
+  assert '"independent_foot_soft_prob"' not in het_fn
+  assert '"split_straddle_prob"' not in het_fn
+  assert '"undulating_soft_prob": 0.65' in het_fn
+  assert '"undulating_min_level_scale": 0.60' in het_fn
 
-  # 5. estimator_ppo.py + rl_cfg.py + go2/__init__.py: L_diff, 8D->5D projection, and 5D ablation task
+  # 5. estimator_ppo.py + rl_cfg.py + go2/__init__.py: L_diff stays opt-in (0.0 by default)
   est_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "rl" / "estimator_ppo.py").read_text(encoding="utf-8")
   assert "estimator_tc_diff_loss_weight: float = 0.0" in est_src
   assert "LEGACY_ESTIMATOR_DIM" in est_src and "phi_true[..., 3:7].mean(dim=-1, keepdim=True)" in est_src
@@ -615,7 +617,8 @@ def test_step2_per_foot_separation_and_5d_ablation() -> None:
   init_src = (_ROOT / "src" / "contact_rl" / "tasks" / "contact" / "config" / "go2" / "__init__.py").read_text(encoding="utf-8")
   assert "Mjlab-Contact-Ablation-5DEstimator-Unitree-Go2" in init_src
   assert "estimator_dim=5" in init_src
-  assert "estimator_tc_diff_loss_weight=3.0" in init_src
+  assert "estimator_tc_diff_loss_weight=3.0" not in init_src
+  assert init_src.count("estimator_tc_diff_loss_weight=0.0") >= 3
 
 
 def test_pooled_cot_aggregation_and_stationary_exclusion() -> None:
